@@ -699,6 +699,16 @@ function sanitizeWebUrl(raw: unknown, allowRelativeAsset = false): string {
   return parsed.toString();
 }
 
+function sanitizeLessonVideoUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^[a-zA-Z0-9_-]{11}$/.test(trimmed)) {
+    return `https://www.youtube.com/watch?v=${trimmed}`;
+  }
+  return sanitizeWebUrl(trimmed, false);
+}
+
 function getUnlockedCoursesForUser(db: SavvvnDatabase, user: UserProfile): Course[] {
   const ownedPackageIds = new Set(user.unlockedPackageIds || []);
   if (ownedPackageIds.size === 0) return [];
@@ -1261,7 +1271,7 @@ app.get('/api/me/courses/:courseId/lessons/:lessonId/video', requireMember, (req
   if (!lesson) {
     return res.status(404).json({ error: 'Lesson not found.' });
   }
-  const safeVideoUrl = lesson.videoUrl ? sanitizeWebUrl(lesson.videoUrl, false) : '';
+  const safeVideoUrl = lesson.videoUrl ? sanitizeLessonVideoUrl(lesson.videoUrl) : '';
   return res.json({
     courseId: course.id,
     lessonId: lesson.id,
@@ -2878,7 +2888,7 @@ app.post('/api/admin/courses', requireAdmin, async (req: AuthedRequest, res) => 
           id: isValidSafeId(les?.id) ? les.id : genId('les'),
           title: String(les?.title || `Lesson ${idx + 1}`).trim().slice(0, 160),
           duration: String(les?.duration || '10:00').trim().slice(0, 32),
-          videoUrl: sanitizeWebUrl(les?.videoUrl || '', false),
+          videoUrl: sanitizeLessonVideoUrl(les?.videoUrl || ''),
           summary: String(les?.summary || '').trim().slice(0, 500),
           order: Number(les?.order) || idx + 1,
         }))
@@ -2928,7 +2938,7 @@ app.patch('/api/admin/courses/:id', requireAdmin, async (req: AuthedRequest, res
           id: isValidSafeId(les?.id) ? les.id : genId('les'),
           title: String(les?.title || `Lesson ${idx + 1}`).trim().slice(0, 160),
           duration: String(les?.duration || '10:00').trim().slice(0, 32),
-          videoUrl: sanitizeWebUrl(les?.videoUrl || '', false),
+          videoUrl: sanitizeLessonVideoUrl(les?.videoUrl || ''),
           summary: String(les?.summary || '').trim().slice(0, 500),
           order: Number(les?.order) || idx + 1,
         }))

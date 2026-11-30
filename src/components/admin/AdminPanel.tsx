@@ -93,6 +93,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   // Filters & interactive modal states
   const [memberSearch, setMemberSearch] = useState('');
+  const [utrSearch, setUtrSearch] = useState('');
   const [paymentFilter, setPaymentFilter] = useState<'all' | 'pending' | 'approved' | 'rejected'>('pending');
   const [orderFilter, setOrderFilter] = useState<string>('all');
   const [screenshotModal, setScreenshotModal] = useState<string | null>(null);
@@ -703,39 +704,71 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 </div>
               )}
 
-              {/* 6. PAYMENT VERIFICATION */}
-              {tab === 'payments' && (
-                <div className="space-y-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <h2 className="font-display text-lg font-bold text-[#0B1E36]">
-                      UPI Payment Verification
-                    </h2>
-                    <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
-                      {(['pending', 'approved', 'rejected', 'all'] as const).map((st) => (
-                        <button
-                          key={st}
-                          type="button"
-                          onClick={() => setPaymentFilter(st)}
-                          className={`px-3 py-1 rounded-md text-xs font-medium capitalize cursor-pointer ${
-                            paymentFilter === st ? 'bg-white text-[#0B1E36]' : 'text-slate-600'
-                          }`}
-                        >
-                          {st}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
+              {/* 6. PAYMENT VERIFICATION & ALL UTR RECORDS */}
+              {tab === 'payments' && (() => {
+                const q = utrSearch.trim().toLowerCase();
+                const filteredPayments = data.payments.filter((p) => {
+                  const matchesStatus = paymentFilter === 'all' || p.status === paymentFilter;
+                  if (!matchesStatus) return false;
+                  if (!q) return true;
+                  return (
+                    p.utr.toLowerCase().includes(q) ||
+                    p.orderId.toLowerCase().includes(q) ||
+                    p.userName.toLowerCase().includes(q) ||
+                    p.userEmail.toLowerCase().includes(q) ||
+                    p.packageName.toLowerCase().includes(q)
+                  );
+                });
+                const statusCounts = {
+                  pending: data.payments.filter((p) => p.status === 'pending').length,
+                  approved: data.payments.filter((p) => p.status === 'approved').length,
+                  rejected: data.payments.filter((p) => p.status === 'rejected').length,
+                  all: data.payments.length,
+                };
 
-                  {data.payments.filter((p) => paymentFilter === 'all' || p.status === paymentFilter)
-                    .length === 0 ? (
-                    <div className="bg-white border border-slate-200 rounded-xl p-8 text-sm text-slate-500">
-                      No payment submissions matching this filter.
+                return (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h2 className="font-display text-lg font-bold text-[#0B1E36]">
+                          UPI Payment Verification & All UTR Records
+                        </h2>
+                        <p className="text-xs text-slate-500">
+                          Search across all submitted UTR references, order IDs, members, and verification notes.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <input
+                          type="text"
+                          placeholder="Search UTR, Order ID, Member..."
+                          value={utrSearch}
+                          onChange={(e) => setUtrSearch(e.target.value)}
+                          className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs bg-white min-w-[210px]"
+                        />
+                        <div className="flex items-center gap-1 p-1 bg-slate-200/70 rounded-lg">
+                          {(['pending', 'approved', 'rejected', 'all'] as const).map((st) => (
+                            <button
+                              key={st}
+                              type="button"
+                              onClick={() => setPaymentFilter(st)}
+                              className={`px-3 py-1 rounded-md text-xs font-medium capitalize cursor-pointer ${
+                                paymentFilter === st ? 'bg-white text-[#0B1E36]' : 'text-slate-600'
+                              }`}
+                            >
+                              {st} ({statusCounts[st]})
+                            </button>
+                          ))}
+                        </div>
+                      </div>
                     </div>
-                  ) : (
-                    <div className="space-y-4">
-                      {data.payments
-                        .filter((p) => paymentFilter === 'all' || p.status === paymentFilter)
-                        .map((p) => (
+
+                    {filteredPayments.length === 0 ? (
+                      <div className="bg-white border border-slate-200 rounded-xl p-8 text-sm text-slate-500">
+                        No UTR payment records matching this filter.
+                      </div>
+                    ) : (
+                      <div className="space-y-4">
+                        {filteredPayments.map((p) => (
                           <div
                             key={p.id}
                             className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col md:flex-row gap-5 justify-between"
@@ -758,6 +791,8 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                         <img
                                           src={safeScreenshot}
                                           alt={`UTR ${p.utr}`}
+                                          loading="lazy"
+                                          decoding="async"
                                           className="w-full h-full object-cover"
                                         />
                                         <span className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white text-xs">
@@ -781,6 +816,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 <div className="text-slate-500">
                                   Order: {p.orderId} · Package: {p.packageName} · Paid to: {p.upiIdPaidTo}
                                 </div>
+                                <div className="text-slate-400 font-mono-num">
+                                  Submitted: {new Date(p.createdAt).toLocaleString('en-IN')}
+                                  {p.verifiedAt
+                                    ? ` · Verified: ${new Date(p.verifiedAt).toLocaleString('en-IN')}`
+                                    : ''}
+                                </div>
                                 <div className="font-semibold capitalize pt-1">
                                   Status:{' '}
                                   <span
@@ -794,7 +835,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                   >
                                     {p.status}
                                   </span>
+                                  {p.verifiedBy ? (
+                                    <span className="font-normal text-slate-500 ml-2">
+                                      by {p.verifiedBy}
+                                    </span>
+                                  ) : null}
                                 </div>
+                                {p.adminNote && (
+                                  <div className="text-slate-600 pt-0.5">
+                                    Note: <span className="font-medium text-[#0B1E36]">{p.adminNote}</span>
+                                  </div>
+                                )}
                               </div>
                             </div>
 
@@ -831,10 +882,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             )}
                           </div>
                         ))}
-                    </div>
-                  )}
-                </div>
-              )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* 7. REFERRAL & SALES */}
               {tab === 'referrals' && (

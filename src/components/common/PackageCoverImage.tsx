@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { Image as ImageIcon } from 'lucide-react';
+import { getSafeMediaSrc } from '../../lib/urlSafety';
 
 interface PackageCoverImageProps {
   src?: string | null;
   alt: string;
   className?: string;
   fallbackMode?: 'branded' | 'empty';
+  eager?: boolean;
 }
 
 export const PackageCoverImage: React.FC<PackageCoverImageProps> = ({
@@ -13,6 +15,7 @@ export const PackageCoverImage: React.FC<PackageCoverImageProps> = ({
   alt,
   className = 'w-full h-full object-cover block',
   fallbackMode = 'branded',
+  eager = false,
 }) => {
   const [failed, setFailed] = useState(false);
 
@@ -20,13 +23,15 @@ export const PackageCoverImage: React.FC<PackageCoverImageProps> = ({
     setFailed(false);
   }, [src]);
 
-  const cleanSrc = (src || '').trim();
+  const cleanSrc = getSafeMediaSrc(src) || '';
 
   if (cleanSrc && !failed) {
     return (
       <img
         src={cleanSrc}
         alt={alt}
+        loading={eager ? 'eager' : 'lazy'}
+        decoding="async"
         referrerPolicy="no-referrer"
         onError={() => setFailed(true)}
         className={className}

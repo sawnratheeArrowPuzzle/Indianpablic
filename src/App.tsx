@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
 import { AlertCircle, Check, Copy, ExternalLink, X } from 'lucide-react';
 import {
@@ -18,17 +18,49 @@ import { TopNav, type PublicRoute } from './components/common/TopNav';
 import { Footer } from './components/common/Footer';
 import { HomePage } from './components/public/HomePage';
 import { PackagesPage, PackageDetailPage } from './components/public/PackagesView';
-import { CheckoutView } from './components/public/CheckoutView';
-import {
-  AboutPage,
-  ContactPage,
-  FaqPage,
-  PrivacyPage,
-  SupportPage,
-  TermsPage,
-} from './components/public/StaticPages';
-import { MemberPortal } from './components/dashboard/MemberPortal';
-import { AdminPanel } from './components/admin/AdminPanel';
+
+const CheckoutView = React.lazy(() =>
+  import('./components/public/CheckoutView').then((m) => ({ default: m.CheckoutView }))
+);
+const AboutPage = React.lazy(() =>
+  import('./components/public/StaticPages').then((m) => ({ default: m.AboutPage }))
+);
+const ContactPage = React.lazy(() =>
+  import('./components/public/StaticPages').then((m) => ({ default: m.ContactPage }))
+);
+const SupportPage = React.lazy(() =>
+  import('./components/public/StaticPages').then((m) => ({ default: m.SupportPage }))
+);
+const FaqPage = React.lazy(() =>
+  import('./components/public/StaticPages').then((m) => ({ default: m.FaqPage }))
+);
+const TermsPage = React.lazy(() =>
+  import('./components/public/StaticPages').then((m) => ({ default: m.TermsPage }))
+);
+const PrivacyPage = React.lazy(() =>
+  import('./components/public/StaticPages').then((m) => ({ default: m.PrivacyPage }))
+);
+const RefundPolicyPage = React.lazy(() =>
+  import('./components/public/StaticPages').then((m) => ({ default: m.RefundPolicyPage }))
+);
+const DisclaimerPage = React.lazy(() =>
+  import('./components/public/StaticPages').then((m) => ({ default: m.DisclaimerPage }))
+);
+const MemberPortal = React.lazy(() =>
+  import('./components/dashboard/MemberPortal').then((m) => ({ default: m.MemberPortal }))
+);
+const AdminPanel = React.lazy(() =>
+  import('./components/admin/AdminPanel').then((m) => ({ default: m.AdminPanel }))
+);
+
+const LazyFallback = () => (
+  <div className="min-h-[40vh] flex items-center justify-center p-8">
+    <div className="text-center space-y-3">
+      <div className="w-7 h-7 rounded-full border-2 border-[#4F1CEB] border-t-transparent animate-spin mx-auto" />
+      <p className="text-xs text-slate-500 font-medium">Loading view...</p>
+    </div>
+  </div>
+);
 
 const SESSION_PKG_KEY = 'savvvn_pending_pkg';
 const SESSION_REF_KEY = 'savvvn_ref_code';
@@ -108,9 +140,18 @@ export function App() {
         setRoute(viewParam === 'checkout' ? 'checkout' : 'package-detail');
       } else if (
         viewParam &&
-        ['home', 'packages', 'about', 'contact', 'support', 'faq', 'terms', 'privacy'].includes(
-          viewParam
-        )
+        [
+          'home',
+          'packages',
+          'about',
+          'contact',
+          'support',
+          'faq',
+          'terms',
+          'privacy',
+          'refund-policy',
+          'disclaimer',
+        ].includes(viewParam)
       ) {
         setRoute(viewParam);
       }
@@ -410,15 +451,17 @@ export function App() {
   if (route === 'admin' && isAuthorizedAdmin(user) && user) {
     return (
       <>
-        <AdminPanel
-          user={user}
-          onOpenMemberDashboard={() => navigate('dashboard')}
-          onGoPublicHome={() => {
-            loadCatalog();
-            navigate('home');
-          }}
-          onLogout={requestLogout}
-        />
+        <Suspense fallback={<LazyFallback />}>
+          <AdminPanel
+            user={user}
+            onOpenMemberDashboard={() => navigate('dashboard')}
+            onGoPublicHome={() => {
+              loadCatalog();
+              navigate('home');
+            }}
+            onLogout={requestLogout}
+          />
+        </Suspense>
         {logoutDialog}
       </>
     );
@@ -428,18 +471,20 @@ export function App() {
   if ((route === 'dashboard' || (route === 'admin' && user && !isAuthorizedAdmin(user))) && user && catalog) {
     return (
       <>
-        <MemberPortal
-          user={user}
-          catalog={catalog}
-          onRefreshUser={(updated) => setUser(updated)}
-          onBuyPackage={handleBuyPackage}
-          onOpenAdmin={() => {
-            if (isAuthorizedAdmin(user)) navigate('admin');
-          }}
-          onGoPublicHome={() => navigate('home')}
-          onLogout={requestLogout}
-          onDeleteAccount={handleDeleteMyAccount}
-        />
+        <Suspense fallback={<LazyFallback />}>
+          <MemberPortal
+            user={user}
+            catalog={catalog}
+            onRefreshUser={(updated) => setUser(updated)}
+            onBuyPackage={handleBuyPackage}
+            onOpenAdmin={() => {
+              if (isAuthorizedAdmin(user)) navigate('admin');
+            }}
+            onGoPublicHome={() => navigate('home')}
+            onLogout={requestLogout}
+            onDeleteAccount={handleDeleteMyAccount}
+          />
+        </Suspense>
         {logoutDialog}
       </>
     );
@@ -608,56 +653,90 @@ export function App() {
 
         {route === 'checkout' &&
           (catalog && selectedPackage ? (
-            <CheckoutView
-              pkg={selectedPackage}
-              catalog={catalog}
-              user={user}
-              referralCode={referralCode}
-              onGoogleSignIn={() => handleGoogleSignIn('checkout')}
-              onBack={() => navigate('package-detail')}
-              onGoToDashboard={() => navigate('dashboard')}
-            />
+            <Suspense fallback={<LazyFallback />}>
+              <CheckoutView
+                pkg={selectedPackage}
+                catalog={catalog}
+                user={user}
+                referralCode={referralCode}
+                onGoogleSignIn={() => handleGoogleSignIn('checkout')}
+                onBack={() => navigate('package-detail')}
+                onGoToDashboard={() => navigate('dashboard')}
+              />
+            </Suspense>
           ) : (
             catalogUnavailableCard
           ))}
 
         {route === 'about' && (
-          <AboutPage
-            catalog={
-              catalog || {
-                packages: [],
-                courses: [],
-                packageCourses: [],
-                offers: [],
-                settings: fallbackSettings,
+          <Suspense fallback={<LazyFallback />}>
+            <AboutPage
+              catalog={
+                catalog || {
+                  packages: [],
+                  courses: [],
+                  packageCourses: [],
+                  offers: [],
+                  settings: fallbackSettings,
+                }
               }
-            }
-            onNavigate={navigate}
-          />
+              onNavigate={navigate}
+            />
+          </Suspense>
         )}
         {route === 'contact' && (
-          <ContactPage
-            catalog={
-              catalog || {
-                packages: [],
-                courses: [],
-                packageCourses: [],
-                offers: [],
-                settings: fallbackSettings,
+          <Suspense fallback={<LazyFallback />}>
+            <ContactPage
+              catalog={
+                catalog || {
+                  packages: [],
+                  courses: [],
+                  packageCourses: [],
+                  offers: [],
+                  settings: fallbackSettings,
+                }
               }
-            }
-          />
+            />
+          </Suspense>
         )}
         {route === 'support' && (
-          <SupportPage
-            user={user}
-            onGoogleSignIn={() => handleGoogleSignIn('support')}
-            onNavigate={navigate}
-          />
+          <Suspense fallback={<LazyFallback />}>
+            <SupportPage
+              user={user}
+              settings={catalog?.settings || fallbackSettings}
+              onGoogleSignIn={() => handleGoogleSignIn('support')}
+              onNavigate={navigate}
+            />
+          </Suspense>
         )}
-        {route === 'faq' && <FaqPage />}
-        {route === 'terms' && <TermsPage />}
-        {route === 'privacy' && <PrivacyPage />}
+        {route === 'faq' && (
+          <Suspense fallback={<LazyFallback />}>
+            <FaqPage />
+          </Suspense>
+        )}
+        {route === 'terms' && (
+          <Suspense fallback={<LazyFallback />}>
+            <TermsPage />
+          </Suspense>
+        )}
+        {route === 'privacy' && (
+          <Suspense fallback={<LazyFallback />}>
+            <PrivacyPage />
+          </Suspense>
+        )}
+        {route === 'refund-policy' && (
+          <Suspense fallback={<LazyFallback />}>
+            <RefundPolicyPage
+              settings={catalog?.settings || fallbackSettings}
+              onNavigate={navigate}
+            />
+          </Suspense>
+        )}
+        {route === 'disclaimer' && (
+          <Suspense fallback={<LazyFallback />}>
+            <DisclaimerPage />
+          </Suspense>
+        )}
 
         {/* If user navigated to dashboard/admin while signed out, show prompt cleanly */}
         {route === 'dashboard' && user && !catalog && catalogUnavailableCard}

@@ -2,6 +2,7 @@ import React from 'react';
 import { Mail, Phone, Youtube, Send, Instagram, Globe } from 'lucide-react';
 import { BrandLogo } from './BrandLogo';
 import type { PublicRoute } from './TopNav';
+import { getSafeExternalUrl } from '../../lib/urlSafety';
 import type { Package, PublicCatalogResponse } from '../../types/savvvn';
 
 interface FooterProps {
@@ -17,9 +18,13 @@ export const Footer: React.FC<FooterProps> = ({
   packages = [],
   settings,
 }) => {
+  const safeYoutube = getSafeExternalUrl(settings?.youtubeUrl);
+  const safeTelegram = getSafeExternalUrl(settings?.telegramUrl);
+  const safeInstagram = getSafeExternalUrl(settings?.instagramUrl);
+
   return (
     <footer className="bg-[#0B1530] text-slate-300">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-12 grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-8">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 py-12 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-8">
         {/* Column 1: Brand */}
         <div className="space-y-2.5">
           <div>
@@ -32,7 +37,7 @@ export const Footer: React.FC<FooterProps> = ({
 
         {/* Column 2: Quick Links */}
         <div className="space-y-3">
-          <h3 className="text-sm font-semibold text-white">Quick Links</h3>
+          <h3 className="text-sm font-semibold text-white">Platform</h3>
           <ul className="space-y-2 text-xs sm:text-sm text-slate-300">
             <li>
               <button
@@ -49,7 +54,7 @@ export const Footer: React.FC<FooterProps> = ({
                 onClick={() => onNavigate('about')}
                 className="hover:text-white transition-colors cursor-pointer"
               >
-                About
+                About Us
               </button>
             </li>
             <li>
@@ -58,7 +63,7 @@ export const Footer: React.FC<FooterProps> = ({
                 onClick={() => onNavigate('contact')}
                 className="hover:text-white transition-colors cursor-pointer"
               >
-                Contact
+                Contact Us
               </button>
             </li>
             <li>
@@ -73,25 +78,59 @@ export const Footer: React.FC<FooterProps> = ({
             <li>
               <button
                 type="button"
-                onClick={() => onNavigate('terms')}
+                onClick={() => onNavigate('support')}
                 className="hover:text-white transition-colors cursor-pointer"
               >
-                Terms
+                Help &amp; Support
               </button>
             </li>
+          </ul>
+        </div>
+
+        {/* Column 3: Legal & Policies */}
+        <div className="space-y-3">
+          <h3 className="text-sm font-semibold text-white">Policies</h3>
+          <ul className="space-y-2 text-xs sm:text-sm text-slate-300">
             <li>
               <button
                 type="button"
                 onClick={() => onNavigate('privacy')}
                 className="hover:text-white transition-colors cursor-pointer"
               >
-                Privacy
+                Privacy Policy
+              </button>
+            </li>
+            <li>
+              <button
+                type="button"
+                onClick={() => onNavigate('terms')}
+                className="hover:text-white transition-colors cursor-pointer"
+              >
+                Terms &amp; Conditions
+              </button>
+            </li>
+            <li>
+              <button
+                type="button"
+                onClick={() => onNavigate('refund-policy')}
+                className="hover:text-white transition-colors cursor-pointer"
+              >
+                Refund Policy
+              </button>
+            </li>
+            <li>
+              <button
+                type="button"
+                onClick={() => onNavigate('disclaimer')}
+                className="hover:text-white transition-colors cursor-pointer"
+              >
+                Disclaimer
               </button>
             </li>
           </ul>
         </div>
 
-        {/* Column 3: Dynamic Packages from Admin/Firestore */}
+        {/* Column 4: Dynamic Packages from Admin/Firestore */}
         <div className="space-y-3">
           <h3 className="text-sm font-semibold text-white">Packages</h3>
           <ul className="space-y-2 text-xs sm:text-sm text-slate-300">
@@ -123,14 +162,14 @@ export const Footer: React.FC<FooterProps> = ({
           </ul>
         </div>
 
-        {/* Column 4: Contact Us */}
+        {/* Column 5: Contact Us */}
         <div className="space-y-3">
           <h3 className="text-sm font-semibold text-white">Contact Us</h3>
           <ul className="space-y-2.5 text-xs sm:text-sm text-slate-300">
             <li className="flex items-center gap-2.5">
               <Mail className="w-4 h-4 text-slate-400 shrink-0" />
               <span className="break-all">
-                {settings?.supportEmail || 'support@savvvnlab.com'}
+                {settings?.supportEmail || 'support@savvvnlab.in'}
               </span>
             </li>
             <li className="flex items-center gap-2.5">
@@ -149,9 +188,9 @@ export const Footer: React.FC<FooterProps> = ({
           <span>© {new Date().getFullYear()} SavvvnLab. All rights reserved.</span>
 
           <div className="flex items-center gap-4 text-slate-300">
-            {settings?.youtubeUrl && (
+            {safeYoutube && (
               <a
-                href={settings.youtubeUrl}
+                href={safeYoutube}
                 target="_blank"
                 rel="noopener noreferrer"
                 aria-label="YouTube"
@@ -160,9 +199,9 @@ export const Footer: React.FC<FooterProps> = ({
                 <Youtube className="w-4 h-4" />
               </a>
             )}
-            {settings?.telegramUrl && (
+            {safeTelegram && (
               <a
-                href={settings.telegramUrl}
+                href={safeTelegram}
                 target="_blank"
                 rel="noopener noreferrer"
                 aria-label="Telegram"
@@ -171,9 +210,9 @@ export const Footer: React.FC<FooterProps> = ({
                 <Send className="w-4 h-4" />
               </a>
             )}
-            {settings?.instagramUrl && (
+            {safeInstagram && (
               <a
-                href={settings.instagramUrl}
+                href={safeInstagram}
                 target="_blank"
                 rel="noopener noreferrer"
                 aria-label="Instagram"
@@ -184,7 +223,7 @@ export const Footer: React.FC<FooterProps> = ({
             )}
             <button
               type="button"
-              aria-label="Support Desk"
+              aria-label="Help and Support"
               onClick={() => onNavigate('support')}
               className="hover:text-white transition-colors cursor-pointer"
             >

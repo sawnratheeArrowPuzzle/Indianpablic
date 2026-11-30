@@ -157,6 +157,8 @@ export const HomePage: React.FC<HomePageProps> = ({
             <img
               src="/assets/savvvn-ui/hero-graduate.jpg"
               alt="SavvvnLab graduate student"
+              fetchPriority="high"
+              decoding="async"
               referrerPolicy="no-referrer"
               className="w-full max-w-xl h-auto object-cover rounded-t-xl lg:rounded-none block"
             />
@@ -196,6 +198,8 @@ export const HomePage: React.FC<HomePageProps> = ({
             <img
               src="/assets/savvvn-ui/never-stop-learning.jpg"
               alt="Learner studying with laptop on SavvvnLab"
+              loading="lazy"
+              decoding="async"
               referrerPolicy="no-referrer"
               className="w-full max-w-xl h-auto object-cover block"
             />
@@ -373,6 +377,8 @@ export const HomePage: React.FC<HomePageProps> = ({
             <img
               src="/assets/savvvn-ui/students-priority.jpg"
               alt="Happy SavvvnLab learners"
+              loading="lazy"
+              decoding="async"
               referrerPolicy="no-referrer"
               className="w-full max-w-2xl h-auto object-cover block"
             />
@@ -419,6 +425,8 @@ export const HomePage: React.FC<HomePageProps> = ({
             <img
               src="/assets/savvvn-ui/books-cap.png"
               alt="Graduation cap on stacked books"
+              loading="lazy"
+              decoding="async"
               referrerPolicy="no-referrer"
               className="w-48 sm:w-52 h-auto object-contain"
             />
@@ -457,6 +465,8 @@ export const HomePage: React.FC<HomePageProps> = ({
               <img
                 src="/assets/savvvn-ui/student-inspiration.jpg"
                 alt="Student writing notes"
+                loading="lazy"
+                decoding="async"
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover block"
               />
@@ -539,6 +549,8 @@ export const HomePage: React.FC<HomePageProps> = ({
               <img
                 src={avatarSrc}
                 alt={`SavvvnLab student ${idx + 1}`}
+                loading="lazy"
+                decoding="async"
                 referrerPolicy="no-referrer"
                 className="w-12 h-12 rounded-full object-cover shrink-0 border border-slate-100"
               />

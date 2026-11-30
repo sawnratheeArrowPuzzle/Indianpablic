@@ -16,6 +16,8 @@ import {
   Copy,
   RefreshCw,
   ShieldCheck,
+  PlayCircle,
+  ExternalLink,
 } from 'lucide-react';
 import { api } from '../../services/api';
 import {
@@ -24,6 +26,13 @@ import {
   syncPackageToFirestore,
   uploadPackageCover,
 } from '../../lib/firebase';
+import { getSafeMediaSrc } from '../../lib/urlSafety';
+import {
+  extractYouTubeVideoId,
+  getSafeVideoLink,
+  getYouTubeThumbnailUrl,
+  normalizeYouTubeInput,
+} from '../../lib/youtube';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 import { PackageCoverImage } from '../common/PackageCoverImage';
 import { PackageCoverCropModal } from './PackageCoverCropModal';
@@ -770,9 +779,11 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
   const [lessons, setLessons] = useState<CourseLesson[]>([]);
   const [selectedPkgId, setSelectedPkgId] = useState<string>(data.packages[0]?.id || '');
   const [busy, setBusy] = useState(false);
+  const [courseError, setCourseError] = useState<string | null>(null);
   const [pendingDeleteCourse, setPendingDeleteCourse] = useState<Course | null>(null);
 
   const openNewCourse = () => {
+    setCourseError(null);
     setEditingCourse({
       title: '',
       category: 'Video Editing',
@@ -795,6 +806,7 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
   };
 
   const openEditCourse = (c: Course) => {
+    setCourseError(null);
     setEditingCourse({ ...c });
     setLessons([...c.lessons]);
   };
@@ -803,8 +815,14 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
     e.preventDefault();
     if (!editingCourse) return;
     setBusy(true);
+    setCourseError(null);
     try {
-      const payload = { ...editingCourse, lessons };
+      const normalizedLessons = lessons.map((les, idx) => ({
+        ...les,
+        videoUrl: normalizeYouTubeInput(les.videoUrl || ''),
+        order: les.order || idx + 1,
+      }));
+      const payload = { ...editingCourse, lessons: normalizedLessons };
       if (editingCourse.id) {
         await api.updateCourse(editingCourse.id, payload);
       } else {
@@ -812,6 +830,8 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
       }
       setEditingCourse(null);
       await onReload();
+    } catch (err: any) {
+      setCourseError(err?.message || 'Could not save course changes.');
     } finally {
       setBusy(false);
     }
@@ -826,9 +846,12 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
       ? currentIds.filter((id) => id !== courseId)
       : [...currentIds, courseId];
     setBusy(true);
+    setCourseError(null);
     try {
       await api.updatePackageCourses(selectedPkgId, nextIds);
       await onReload();
+    } catch (err: any) {
+      setCourseError(err?.message || 'Could not update package course mapping.');
     } finally {
       setBusy(false);
     }
@@ -840,8 +863,15 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
 
   return (
     <div className="space-y-8">
-      <div className="flex items-center justify-between gap-4">
-        <h2 className="font-display text-lg font-bold text-[#0B1E36]">Courses & Lessons</h2>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="font-display text-lg font-bold text-[#0B1E36]">
+            Courses & YouTube Video Management
+          </h2>
+          <p className="text-xs text-slate-500">
+            Attach YouTube video links or 11-character video IDs to any lesson; videos play securely inside unlocked member dashboards.
+          </p>
+        </div>
         <button
           type="button"
           onClick={openNewCourse}
@@ -851,6 +881,13 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
           <span>New Course</span>
         </button>
       </div>
+
+      {courseError && (
+        <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{courseError}</span>
+        </div>
+      )}
 
       {editingCourse && (
         <form onSubmit={handleSaveCourse} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
@@ -906,6 +943,40 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
             </div>
           </div>
 
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-end">
+            <div className="sm:col-span-9">
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Course Cover Thumbnail URL (HTTPS or YouTube thumbnail)
+              </label>
+              <input
+                type="text"
+                value={editingCourse.thumbnail || ''}
+                onChange={(e) => setEditingCourse({ ...editingCourse, thumbnail: e.target.value })}
+                placeholder="https://... or /src/assets/images/..."
+                className="w-full px-3 py-2 rounded-lg border border-slate-300 text-xs font-mono-num"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              {(() => {
+                const safeThumb = getSafeMediaSrc(editingCourse.thumbnail);
+                return safeThumb ? (
+                  <img
+                    src={safeThumb}
+                    alt="Course preview"
+                    loading="lazy"
+                    decoding="async"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-16 rounded-lg object-cover border border-slate-200"
+                  />
+                ) : (
+                  <div className="w-full h-16 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-[11px] text-slate-400">
+                    No Preview
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">Description</label>
             <textarea
@@ -918,7 +989,9 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
 
           <div className="space-y-3 pt-2 border-t border-slate-100">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-semibold text-[#0B1E36]">Course Lessons</span>
+              <span className="text-xs font-semibold text-[#0B1E36]">
+                Course Lessons & YouTube Video Links
+              </span>
               <button
                 type="button"
                 onClick={() =>
@@ -940,68 +1013,128 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
               </button>
             </div>
 
-            {lessons.map((les, idx) => (
-              <div key={les.id} className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2">
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-                  <input
-                    type="text"
-                    required
-                    placeholder="Lesson Title"
-                    value={les.title}
-                    onChange={(e) => {
-                      const next = [...lessons];
-                      next[idx] = { ...les, title: e.target.value };
-                      setLessons(next);
-                    }}
-                    className="sm:col-span-2 px-3 py-1.5 rounded border border-slate-300 text-xs bg-white"
-                  />
-                  <input
-                    type="text"
-                    placeholder="Duration (e.g. 15:00)"
-                    value={les.duration}
-                    onChange={(e) => {
-                      const next = [...lessons];
-                      next[idx] = { ...les, duration: e.target.value };
-                      setLessons(next);
-                    }}
-                    className="px-3 py-1.5 rounded border border-slate-300 font-mono-num text-xs bg-white"
-                  />
-                </div>
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  <input
-                    type="text"
-                    placeholder="Lesson Video URL (optional)"
-                    value={les.videoUrl || ''}
-                    onChange={(e) => {
-                      const next = [...lessons];
-                      next[idx] = { ...les, videoUrl: e.target.value };
-                      setLessons(next);
-                    }}
-                    className="px-3 py-1.5 rounded border border-slate-300 text-xs bg-white"
-                  />
-                  <div className="flex items-center gap-2">
+            {lessons.map((les, idx) => {
+              const ytId = extractYouTubeVideoId(les.videoUrl || '');
+              const ytThumb = getYouTubeThumbnailUrl(les.videoUrl || '', 'mqdefault');
+              const ytHqThumb = getYouTubeThumbnailUrl(les.videoUrl || '', 'hqdefault');
+              const safeVideoHref = getSafeVideoLink(les.videoUrl || '');
+
+              return (
+                <div key={les.id} className="p-3 bg-slate-50 border border-slate-200 rounded-lg space-y-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
                     <input
                       type="text"
-                      placeholder="Short summary"
-                      value={les.summary}
+                      required
+                      placeholder="Lesson Title"
+                      value={les.title}
                       onChange={(e) => {
                         const next = [...lessons];
-                        next[idx] = { ...les, summary: e.target.value };
+                        next[idx] = { ...les, title: e.target.value };
                         setLessons(next);
                       }}
-                      className="flex-1 px-3 py-1.5 rounded border border-slate-300 text-xs bg-white"
+                      className="sm:col-span-2 px-3 py-1.5 rounded border border-slate-300 text-xs bg-white"
                     />
-                    <button
-                      type="button"
-                      onClick={() => setLessons(lessons.filter((_, i) => i !== idx))}
-                      className="p-1.5 text-red-600 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <input
+                      type="text"
+                      placeholder="Duration (e.g. 15:00)"
+                      value={les.duration}
+                      onChange={(e) => {
+                        const next = [...lessons];
+                        next[idx] = { ...les, duration: e.target.value };
+                        setLessons(next);
+                      }}
+                      className="px-3 py-1.5 rounded border border-slate-300 font-mono-num text-xs bg-white"
+                    />
                   </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      placeholder="YouTube URL or Video ID (e.g. https://youtu.be/...)"
+                      value={les.videoUrl || ''}
+                      onChange={(e) => {
+                        const next = [...lessons];
+                        next[idx] = { ...les, videoUrl: e.target.value };
+                        setLessons(next);
+                      }}
+                      onBlur={(e) => {
+                        const normalized = normalizeYouTubeInput(e.target.value);
+                        if (normalized !== (les.videoUrl || '')) {
+                          const next = [...lessons];
+                          next[idx] = { ...les, videoUrl: normalized };
+                          setLessons(next);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded border border-slate-300 text-xs font-mono-num bg-white"
+                    />
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        placeholder="Short summary"
+                        value={les.summary}
+                        onChange={(e) => {
+                          const next = [...lessons];
+                          next[idx] = { ...les, summary: e.target.value };
+                          setLessons(next);
+                        }}
+                        className="flex-1 px-3 py-1.5 rounded border border-slate-300 text-xs bg-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setLessons(lessons.filter((_, i) => i !== idx))}
+                        aria-label="Remove lesson"
+                        className="p-1.5 text-red-600 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {ytId && ytThumb && (
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200/80 text-xs">
+                      <div className="flex items-center gap-2.5">
+                        <img
+                          src={ytThumb}
+                          alt={`YouTube preview ${ytId}`}
+                          loading="lazy"
+                          decoding="async"
+                          referrerPolicy="no-referrer"
+                          className="w-16 h-10 rounded object-cover border border-slate-200 shrink-0"
+                        />
+                        <div className="text-slate-600">
+                          <span className="inline-flex items-center gap-1 font-semibold text-[#16A34A]">
+                            <PlayCircle className="w-3.5 h-3.5" />
+                            YouTube Detected
+                          </span>
+                          <div className="font-mono-num text-[11px] text-slate-500">ID: {ytId}</div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-3">
+                        {ytHqThumb && (
+                          <button
+                            type="button"
+                            onClick={() => setEditingCourse({ ...editingCourse, thumbnail: ytHqThumb })}
+                            className="text-[11px] font-semibold text-[#0B1E36] hover:text-[#0D9488] underline cursor-pointer"
+                          >
+                            Use as Course Cover
+                          </button>
+                        )}
+                        {safeVideoHref && (
+                          <a
+                            href={safeVideoHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[11px] font-semibold text-[#0D9488] inline-flex items-center gap-1 hover:underline"
+                          >
+                            <span>Open</span>
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <div className="flex gap-3">
@@ -1025,33 +1158,41 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
 
       {/* Courses List */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {data.courses.map((c) => (
-          <div key={c.id} className="bg-white border border-slate-200 rounded-xl p-5 flex items-start justify-between gap-4">
-            <div className="space-y-1">
-              <div className="text-xs text-slate-500">
-                {c.category} · {c.lessons.length} Lessons · {c.level}
+        {data.courses.map((c) => {
+          const videosAttached = c.lessons.filter((l) => Boolean(getSafeVideoLink(l.videoUrl || ''))).length;
+          return (
+            <div key={c.id} className="bg-white border border-slate-200 rounded-xl p-5 flex items-start justify-between gap-4">
+              <div className="space-y-1">
+                <div className="text-xs text-slate-500">
+                  {c.category} · {c.lessons.length} Lessons · {c.level}
+                </div>
+                <h3 className="font-display text-base font-bold text-[#0B1E36]">{c.title}</h3>
+                <p className="text-xs text-slate-600">{c.description}</p>
+                <div className="text-[11px] font-medium pt-1">
+                  <span className={videosAttached > 0 ? 'text-[#0D9488]' : 'text-amber-700'}>
+                    {videosAttached}/{c.lessons.length} Lesson Video{c.lessons.length === 1 ? '' : 's'} Ready
+                  </span>
+                </div>
               </div>
-              <h3 className="font-display text-base font-bold text-[#0B1E36]">{c.title}</h3>
-              <p className="text-xs text-slate-600">{c.description}</p>
+              <div className="flex flex-col gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => openEditCourse(c)}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-[#0B1E36] cursor-pointer"
+                >
+                  Edit & Videos
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPendingDeleteCourse(c)}
+                  className="px-3 py-1.5 rounded-lg text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
+                >
+                  Delete
+                </button>
+              </div>
             </div>
-            <div className="flex flex-col gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => openEditCourse(c)}
-                className="px-3 py-1.5 rounded-lg border border-slate-300 text-xs font-semibold text-[#0B1E36] cursor-pointer"
-              >
-                Edit
-              </button>
-              <button
-                type="button"
-                onClick={() => setPendingDeleteCourse(c)}
-                className="px-3 py-1.5 rounded-lg text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
-              >
-                Delete
-              </button>
-            </div>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       <ConfirmDialog
@@ -1065,10 +1206,14 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
         onConfirm={async () => {
           if (!pendingDeleteCourse) return;
           setBusy(true);
+          setCourseError(null);
           try {
             await api.deleteCourse(pendingDeleteCourse.id);
             setPendingDeleteCourse(null);
             await onReload();
+          } catch (err: any) {
+            setCourseError(err?.message || 'Could not delete course.');
+            setPendingDeleteCourse(null);
           } finally {
             setBusy(false);
           }
@@ -1394,15 +1539,23 @@ export const AdminCommunicationAndSecurity: React.FC<
 
   const [replyMap, setReplyMap] = useState<Record<string, { status: 'open' | 'in_progress' | 'resolved'; text: string }>>({});
   const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [pendingDeleteOfferId, setPendingDeleteOfferId] = useState<string | null>(null);
 
   if (mode === 'offers') {
     return (
       <div className="space-y-6">
+        {actionError && (
+          <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+        )}
         <form
           onSubmit={async (e) => {
             e.preventDefault();
             setBusy(true);
+            setActionError(null);
             try {
               await api.createOffer({
                 title: offerTitle,
@@ -1415,6 +1568,8 @@ export const AdminCommunicationAndSecurity: React.FC<
               setOfferHighlight('');
               setOfferValid('');
               await onReload();
+            } catch (err: any) {
+              setActionError(err?.message || 'Failed to publish offer.');
             } finally {
               setBusy(false);
             }
@@ -1495,10 +1650,14 @@ export const AdminCommunicationAndSecurity: React.FC<
           onConfirm={async () => {
             if (!pendingDeleteOfferId) return;
             setBusy(true);
+            setActionError(null);
             try {
               await api.deleteOffer(pendingDeleteOfferId);
               setPendingDeleteOfferId(null);
               await onReload();
+            } catch (err: any) {
+              setActionError(err?.message || 'Failed to delete offer.');
+              setPendingDeleteOfferId(null);
             } finally {
               setBusy(false);
             }
@@ -1512,10 +1671,17 @@ export const AdminCommunicationAndSecurity: React.FC<
   if (mode === 'notifications') {
     return (
       <div className="space-y-6">
+        {actionError && (
+          <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+        )}
         <form
           onSubmit={async (e) => {
             e.preventDefault();
             setBusy(true);
+            setActionError(null);
             try {
               await api.broadcastNotification({
                 userId: ntfUserId,
@@ -1525,6 +1691,8 @@ export const AdminCommunicationAndSecurity: React.FC<
               setNtfTitle('');
               setNtfMsg('');
               await onReload();
+            } catch (err: any) {
+              setActionError(err?.message || 'Failed to send notification.');
             } finally {
               setBusy(false);
             }
@@ -1590,6 +1758,12 @@ export const AdminCommunicationAndSecurity: React.FC<
         <h2 className="font-display text-lg font-bold text-[#0B1E36]">
           Support Tickets & Contact Inquiries ({data.tickets.length})
         </h2>
+        {actionError && (
+          <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+        )}
         {data.tickets.length === 0 ? (
           <div className="bg-white border border-slate-200 rounded-xl p-8 text-sm text-slate-500">
             No support tickets or contact inquiries yet.
@@ -1638,14 +1812,23 @@ export const AdminCommunicationAndSecurity: React.FC<
                   />
                   <button
                     type="button"
+                    disabled={busy}
                     onClick={async () => {
-                      await api.replySupportTicket(t.id, {
-                        status: draft.status,
-                        adminReply: draft.text,
-                      });
-                      await onReload();
+                      setBusy(true);
+                      setActionError(null);
+                      try {
+                        await api.replySupportTicket(t.id, {
+                          status: draft.status,
+                          adminReply: draft.text,
+                        });
+                        await onReload();
+                      } catch (err: any) {
+                        setActionError(err?.message || 'Failed to update support ticket.');
+                      } finally {
+                        setBusy(false);
+                      }
                     }}
-                    className="px-4 py-1.5 rounded-lg bg-[#0B1E36] text-white text-xs font-semibold cursor-pointer"
+                    className="px-4 py-1.5 rounded-lg bg-[#0B1E36] text-white text-xs font-semibold cursor-pointer disabled:opacity-60"
                   >
                     Update
                   </button>

@@ -11,6 +11,7 @@ import {
   Smartphone,
 } from 'lucide-react';
 import { BrandLogo } from '../common/BrandLogo';
+import { getSafeMediaSrc } from '../../lib/urlSafety';
 import { api } from '../../services/api';
 import type { Order, Package, Payment, PublicCatalogResponse, UserProfile } from '../../types/savvvn';
 
@@ -76,6 +77,7 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
   const upiId = catalog.settings.upiId?.trim() || '469519102@ybl';
   const payeeName = catalog.settings.upiPayeeName?.trim() || 'SavvvnLab';
   const payableAmount = Number(order?.amount || pkg.price);
+  const safeCustomQrUrl = getSafeMediaSrc(catalog.settings.customUpiQrUrl);
 
   useEffect(() => {
     let cancelled = false;
@@ -299,14 +301,16 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
                 {/* Left: UPI QR & ID */}
                 <div className="md:col-span-5 bg-[#F8FAFC] border border-slate-200 rounded-xl p-5 flex flex-col items-center text-center space-y-4">
                   <div className="text-xs font-semibold text-slate-500 uppercase tracking-wider">
-                    Scan & Pay Exact Amount
+                    Scan &amp; Pay Exact Amount
                   </div>
 
                   <div className="bg-white p-3 rounded-xl border border-slate-200">
-                    {catalog.settings.customUpiQrUrl ? (
+                    {safeCustomQrUrl ? (
                       <img
-                        src={catalog.settings.customUpiQrUrl}
+                        src={safeCustomQrUrl}
                         alt="SavvvnLab UPI QR Code"
+                        loading="lazy"
+                        decoding="async"
                         referrerPolicy="no-referrer"
                         className="w-44 h-44 object-contain"
                       />
@@ -352,6 +356,9 @@ export const CheckoutView: React.FC<CheckoutViewProps> = ({
 
                   <p className="text-xs text-slate-500 leading-relaxed">
                     {catalog.settings.upiInstructions}
+                  </p>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Support: {catalog.settings.supportEmail || 'support@savvvnlab.in'} · Verified digital packages unlock manually upon UTR confirmation.
                   </p>
                 </div>
 

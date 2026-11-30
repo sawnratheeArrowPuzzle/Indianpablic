@@ -23,6 +23,8 @@ import {
   X,
   Shield,
   Trash2,
+  CreditCard,
+  Play,
 } from 'lucide-react';
 import { api } from '../../services/api';
 import {
@@ -34,6 +36,11 @@ import {
 } from '../../lib/firebase';
 import { normalizeAvatarConfig } from '../../lib/avatarPresets';
 import { getSafeExternalUrl, getSafeMediaSrc } from '../../lib/urlSafety';
+import {
+  getYouTubeEmbedUrl,
+  getYouTubeThumbnailUrl,
+  isYouTubeUrl,
+} from '../../lib/youtube';
 import { BrandLogo } from '../common/BrandLogo';
 import { ConfirmDialog } from '../common/ConfirmDialog';
 import { UserAvatar } from '../common/UserAvatar';
@@ -50,6 +57,7 @@ import type {
 type MemberTab =
   | 'dashboard'
   | 'courses'
+  | 'payments'
   | 'packages'
   | 'affiliate'
   | 'team'
@@ -139,6 +147,7 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
   const [courseFilter, setCourseFilter] = useState('All');
   const [activeCourse, setActiveCourse] = useState<Course | null>(null);
   const [activeLessonIndex, setActiveLessonIndex] = useState(0);
+  const [activeVideoPlaying, setActiveVideoPlaying] = useState(false);
   const [verifiedLessonVideo, setVerifiedLessonVideo] = useState<{
     key: string;
     url: string;
@@ -238,6 +247,7 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
     activeCourse && currentLesson ? `${activeCourse.id}:${currentLesson.id}` : '';
 
   useEffect(() => {
+    setActiveVideoPlaying(false);
     if (!activeCourse || !currentLesson) {
       setVerifiedLessonVideo({ key: '', url: '', loading: false, error: null });
       return;
@@ -383,6 +393,7 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
   const sidebarItems: Array<{ id: MemberTab; label: string; icon: React.ReactNode }> = [
     { id: 'dashboard', label: 'Dashboard', icon: <LayoutDashboard className="w-4 h-4" /> },
     { id: 'courses', label: 'My Courses', icon: <BookOpen className="w-4 h-4" /> },
+    { id: 'payments', label: 'My Payments', icon: <CreditCard className="w-4 h-4" /> },
     { id: 'packages', label: 'Packages', icon: <PackageIcon className="w-4 h-4" /> },
     { id: 'affiliate', label: 'Affiliate Link', icon: <Link2 className="w-4 h-4" /> },
     { id: 'team', label: 'My Team', icon: <Users className="w-4 h-4" /> },
@@ -489,7 +500,7 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
                   key={item.id}
                   type="button"
                   onClick={() => selectTab(item.id)}
-                  className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium ${
+                  className={`w-full min-h-[44px] flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium ${
                     tab === item.id ? 'bg-[#0D9488] text-white' : 'text-slate-300'
                   }`}
                 >
@@ -649,6 +660,13 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
                       </button>
                       <button
                         type="button"
+                        onClick={() => selectTab('payments')}
+                        className="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0B1E36] text-xs font-semibold cursor-pointer"
+                      >
+                        My Payments ({overview.payments.length})
+                      </button>
+                      <button
+                        type="button"
                         onClick={() => selectTab('wallet')}
                         className="px-4 py-2 rounded-lg bg-[#0D9488] text-white text-xs font-semibold cursor-pointer"
                       >
@@ -700,17 +718,26 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
 
                   {/* Recent Orders / Payment Status */}
                   <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <h3 className="font-display text-base font-bold text-[#0B1E36]">
                         Your Package Orders
                       </h3>
-                      <button
-                        type="button"
-                        onClick={() => selectTab('packages')}
-                        className="text-xs font-semibold text-[#0D9488] cursor-pointer"
-                      >
-                        Browse Packages
-                      </button>
+                      <div className="flex items-center gap-4">
+                        <button
+                          type="button"
+                          onClick={() => selectTab('payments')}
+                          className="text-xs font-semibold text-[#0B1E36] hover:text-[#0D9488] cursor-pointer"
+                        >
+                          View Payment Proofs & UTR
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => selectTab('packages')}
+                          className="text-xs font-semibold text-[#0D9488] cursor-pointer"
+                        >
+                          Browse Packages
+                        </button>
+                      </div>
                     </div>
                     {overview.orders.length === 0 ? (
                       <div className="py-6 text-sm text-slate-500">
@@ -787,38 +814,111 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
                         <div className="lg:col-span-8 space-y-4">
                           {activeCourse.lessons[activeLessonIndex] ? (
                             <>
-                              <div className="aspect-video bg-[#0B1E36] rounded-xl flex flex-col items-center justify-center text-white p-6 text-center">
-                                <PlayCircle className="w-12 h-12 text-teal-300 mb-3" />
-                                <h3 className="font-display text-lg font-bold">
-                                  {activeCourse.lessons[activeLessonIndex].title}
-                                </h3>
-                                <p className="text-xs text-slate-300 mt-1 max-w-md">
-                                  {activeCourse.lessons[activeLessonIndex].summary}
-                                </p>
-                                {verifiedLessonVideo.key === currentLessonKey && verifiedLessonVideo.loading ? (
-                                  <span className="mt-4 text-xs text-teal-200">
-                                    Verifying package access...
-                                  </span>
-                                ) : verifiedLessonVideo.key === currentLessonKey && verifiedLessonVideo.error ? (
-                                  <span className="mt-4 px-3 py-1.5 rounded-lg bg-red-900/50 border border-red-400/40 text-xs text-red-100">
-                                    {verifiedLessonVideo.error}
-                                  </span>
-                                ) : verifiedLessonVideo.key === currentLessonKey && verifiedLessonVideo.url ? (
-                                  <a
-                                    href={verifiedLessonVideo.url}
-                                    target="_blank"
-                                    rel="noopener noreferrer"
-                                    className="mt-4 px-4 py-2 rounded-lg bg-[#0D9488] text-white text-xs font-semibold inline-flex items-center gap-1.5"
-                                  >
-                                    <span>Open Lesson Video</span>
-                                    <ExternalLink className="w-3.5 h-3.5" />
-                                  </a>
-                                ) : (
-                                  <span className="mt-4 text-xs text-slate-400">
-                                    Lesson video link is not uploaded yet.
-                                  </span>
-                                )}
-                              </div>
+                              {(() => {
+                                const current = activeCourse.lessons[activeLessonIndex];
+                                const isVerifiedCurrent = verifiedLessonVideo.key === currentLessonKey;
+                                const videoUrl = isVerifiedCurrent ? verifiedLessonVideo.url : '';
+                                const embedUrl = videoUrl && isYouTubeUrl(videoUrl) ? getYouTubeEmbedUrl(videoUrl) : null;
+                                const ytThumb = videoUrl ? getYouTubeThumbnailUrl(videoUrl, 'hqdefault') : null;
+
+                                if (isVerifiedCurrent && !verifiedLessonVideo.loading && !verifiedLessonVideo.error && embedUrl) {
+                                  return (
+                                    <div className="space-y-3">
+                                      <div className="aspect-video bg-[#0B1E36] rounded-xl overflow-hidden relative border border-slate-200">
+                                        {activeVideoPlaying ? (
+                                          <iframe
+                                            src={embedUrl}
+                                            title={current.title}
+                                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                                            allowFullScreen
+                                            loading="lazy"
+                                            referrerPolicy="strict-origin-when-cross-origin"
+                                            className="w-full h-full border-0"
+                                          />
+                                        ) : (
+                                          <button
+                                            type="button"
+                                            onClick={() => setActiveVideoPlaying(true)}
+                                            aria-label={`Play ${current.title}`}
+                                            className="w-full h-full relative flex flex-col items-center justify-center text-white text-center group cursor-pointer"
+                                          >
+                                            {ytThumb && (
+                                              <img
+                                                src={ytThumb}
+                                                alt={current.title}
+                                                loading="lazy"
+                                                decoding="async"
+                                                referrerPolicy="no-referrer"
+                                                className="absolute inset-0 w-full h-full object-cover opacity-55 group-hover:opacity-65 transition-opacity"
+                                              />
+                                            )}
+                                            <div className="relative z-10 flex flex-col items-center px-6">
+                                              <span className="w-16 h-16 rounded-full bg-[#0D9488] group-hover:bg-[#0f766e] text-white flex items-center justify-center shadow-lg transition-transform group-hover:scale-105 mb-3">
+                                                <Play className="w-7 h-7 fill-white ml-0.5" />
+                                              </span>
+                                              <h3 className="font-display text-lg font-bold drop-shadow-sm">
+                                                {current.title}
+                                              </h3>
+                                              <p className="text-xs text-slate-100 mt-1 max-w-md drop-shadow-sm">
+                                                {current.summary}
+                                              </p>
+                                            </div>
+                                          </button>
+                                        )}
+                                      </div>
+                                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
+                                        <span>
+                                          Click play above to stream securely inside SavvvnLab.
+                                        </span>
+                                        <a
+                                          href={videoUrl}
+                                          target="_blank"
+                                          rel="noopener noreferrer"
+                                          className="inline-flex items-center gap-1 font-semibold text-[#0D9488] hover:underline"
+                                        >
+                                          <span>Open on YouTube</span>
+                                          <ExternalLink className="w-3.5 h-3.5" />
+                                        </a>
+                                      </div>
+                                    </div>
+                                  );
+                                }
+
+                                return (
+                                  <div className="aspect-video bg-[#0B1E36] rounded-xl flex flex-col items-center justify-center text-white p-6 text-center">
+                                    <PlayCircle className="w-12 h-12 text-teal-300 mb-3" />
+                                    <h3 className="font-display text-lg font-bold">
+                                      {current.title}
+                                    </h3>
+                                    <p className="text-xs text-slate-300 mt-1 max-w-md">
+                                      {current.summary}
+                                    </p>
+                                    {isVerifiedCurrent && verifiedLessonVideo.loading ? (
+                                      <span className="mt-4 text-xs text-teal-200">
+                                        Verifying package access...
+                                      </span>
+                                    ) : isVerifiedCurrent && verifiedLessonVideo.error ? (
+                                      <span className="mt-4 px-3 py-1.5 rounded-lg bg-red-900/50 border border-red-400/40 text-xs text-red-100">
+                                        {verifiedLessonVideo.error}
+                                      </span>
+                                    ) : isVerifiedCurrent && videoUrl ? (
+                                      <a
+                                        href={videoUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="mt-4 px-4 py-2 rounded-lg bg-[#0D9488] text-white text-xs font-semibold inline-flex items-center gap-1.5"
+                                      >
+                                        <span>Open Lesson Video</span>
+                                        <ExternalLink className="w-3.5 h-3.5" />
+                                      </a>
+                                    ) : (
+                                      <span className="mt-4 text-xs text-slate-400">
+                                        Lesson video link is not uploaded yet.
+                                      </span>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                               <div className="text-sm text-slate-600">
                                 Duration: <span className="font-mono-num font-semibold">{activeCourse.lessons[activeLessonIndex].duration}</span>
                               </div>
@@ -897,11 +997,17 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
                             >
                               <div>
                                 {(() => {
-                                  const safeThumb = getSafeMediaSrc(course.thumbnail);
+                                  const lessonThumb =
+                                    course.lessons
+                                      .map((l) => getYouTubeThumbnailUrl(l.videoUrl || '', 'hqdefault'))
+                                      .find(Boolean) || '';
+                                  const safeThumb = getSafeMediaSrc(course.thumbnail) || lessonThumb;
                                   return safeThumb ? (
                                     <img
                                       src={safeThumb}
                                       alt={course.title}
+                                      loading="lazy"
+                                      decoding="async"
                                       referrerPolicy="no-referrer"
                                       className="w-full h-44 object-cover"
                                     />
@@ -939,6 +1045,162 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
                       )}
                     </>
                   )}
+                </div>
+              )}
+
+              {/* TAB: MY PAYMENTS */}
+              {tab === 'payments' && overview && (
+                <div className="space-y-6">
+                  {/* Verification Status Guide */}
+                  <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <h2 className="font-display text-lg font-bold text-[#0B1E36]">
+                        My Payments & Verification Status
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => selectTab('packages')}
+                        className="px-3.5 py-1.5 rounded-lg bg-[#0B1E36] text-white text-xs font-semibold cursor-pointer"
+                      >
+                        Buy / Upgrade Package
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                      <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="font-semibold text-amber-700">1. Pending Verification</div>
+                        <p className="text-slate-600 mt-1">
+                          Your UTR and screenshot are received. Admin verifies payments manually against bank records.
+                        </p>
+                      </div>
+                      <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="font-semibold text-[#16A34A]">2. Approved / Paid</div>
+                        <p className="text-slate-600 mt-1">
+                          Payment matched. Your package courses unlock automatically in My Courses.
+                        </p>
+                      </div>
+                      <div className="p-3 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="font-semibold text-[#DC2626]">3. Rejected / Refunded</div>
+                        <p className="text-slate-600 mt-1">
+                          Check the admin note below or raise a ticket in Support with your order ID and UTR.
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Submitted UPI Proofs & UTRs */}
+                  <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+                    <h3 className="font-display text-base font-bold text-[#0B1E36]">
+                      Submitted UPI Payment Proofs ({overview.payments.length})
+                    </h3>
+                    {overview.payments.length === 0 ? (
+                      <p className="text-sm text-slate-500">
+                        No UPI payment proofs submitted yet.
+                      </p>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-sm">
+                          <thead>
+                            <tr className="border-b border-slate-200 text-xs text-slate-500">
+                              <th className="py-2 pr-4">Date</th>
+                              <th className="py-2 pr-4">UTR Reference</th>
+                              <th className="py-2 pr-4">Package</th>
+                              <th className="py-2 pr-4">Amount</th>
+                              <th className="py-2 pr-4">Paid To</th>
+                              <th className="py-2 pr-4">Status</th>
+                              <th className="py-2">Admin Note</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {overview.payments.map((p) => (
+                              <tr key={p.id} className="h-11">
+                                <td className="py-2 pr-4 font-mono-num text-xs text-slate-500 whitespace-nowrap">
+                                  {new Date(p.createdAt).toLocaleDateString('en-IN')}
+                                </td>
+                                <td className="py-2 pr-4 font-mono-num text-xs font-semibold text-[#0B1E36]">
+                                  {p.utr}
+                                </td>
+                                <td className="py-2 pr-4 text-xs text-[#0B1E36]">
+                                  {p.packageName}
+                                  <div className="font-mono-num text-[11px] text-slate-400">{p.orderId}</div>
+                                </td>
+                                <td className="py-2 pr-4 font-mono-num font-semibold">
+                                  ₹{p.amount.toLocaleString('en-IN')}
+                                </td>
+                                <td className="py-2 pr-4 font-mono-num text-xs text-slate-600">
+                                  {p.upiIdPaidTo}
+                                </td>
+                                <td className="py-2 pr-4 text-xs font-semibold capitalize">
+                                  <span
+                                    className={
+                                      p.status === 'approved'
+                                        ? 'text-[#16A34A]'
+                                        : p.status === 'rejected'
+                                        ? 'text-[#DC2626]'
+                                        : 'text-amber-700'
+                                    }
+                                  >
+                                    {p.status}
+                                  </span>
+                                </td>
+                                <td className="py-2 text-xs text-slate-600">
+                                  {p.adminNote || '—'}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Package Orders Summary */}
+                  <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+                    <h3 className="font-display text-base font-bold text-[#0B1E36]">
+                      Package Orders ({overview.orders.length})
+                    </h3>
+                    {overview.orders.length === 0 ? (
+                      <p className="text-sm text-slate-500">No package orders placed yet.</p>
+                    ) : (
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-sm">
+                          <thead>
+                            <tr className="border-b border-slate-200 text-xs text-slate-500">
+                              <th className="py-2 pr-4">Order ID</th>
+                              <th className="py-2 pr-4">Package</th>
+                              <th className="py-2 pr-4">Amount</th>
+                              <th className="py-2 pr-4">Status</th>
+                              <th className="py-2">Date</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {overview.orders.map((ord) => (
+                              <tr key={ord.id} className="h-11">
+                                <td className="py-2 pr-4 font-mono-num text-xs text-[#0B1E36]">{ord.id}</td>
+                                <td className="py-2 pr-4 font-medium text-[#0B1E36]">{ord.packageName}</td>
+                                <td className="py-2 pr-4 font-mono-num">₹{ord.amount.toLocaleString('en-IN')}</td>
+                                <td className="py-2 pr-4 text-xs font-semibold capitalize">
+                                  <span
+                                    className={
+                                      ord.status === 'paid'
+                                        ? 'text-[#16A34A]'
+                                        : ord.status === 'rejected' || ord.status === 'refunded'
+                                        ? 'text-[#DC2626]'
+                                        : 'text-amber-700'
+                                    }
+                                  >
+                                    {ord.status.replace('_', ' ')}
+                                  </span>
+                                </td>
+                                <td className="py-2 text-xs font-mono-num text-slate-500">
+                                  {new Date(ord.createdAt).toLocaleDateString('en-IN')}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -1602,9 +1864,36 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
                       Member Profile & UPI Payout Details
                     </h2>
 
-                    <div className="text-xs text-slate-500">
-                      Email: <strong className="text-[#0B1E36]">{user.email}</strong> · Code:{' '}
-                      <span className="font-mono-num font-semibold">{refCode}</span>
+                    <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs text-slate-600">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          Email: <strong className="text-[#0B1E36]">{activeUser.email}</strong>
+                        </span>
+                        <span>
+                          Referral Code:{' '}
+                          <span className="font-mono-num font-semibold text-[#0B1E36]">{refCode}</span>
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/80">
+                        <div className="min-w-0">
+                          <span className="text-slate-500">Unique User ID: </span>
+                          <span className="font-mono-num font-semibold text-[#0B1E36] break-all">
+                            {activeUser.uid}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => copyText('uid', activeUser.uid)}
+                          className="px-2.5 py-1 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[11px] font-semibold text-[#0B1E36] inline-flex items-center gap-1 shrink-0 cursor-pointer"
+                        >
+                          {copiedKey === 'uid' ? (
+                            <Check className="w-3 h-3 text-[#16A34A]" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          <span>{copiedKey === 'uid' ? 'Copied' : 'Copy UID'}</span>
+                        </button>
+                      </div>
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>

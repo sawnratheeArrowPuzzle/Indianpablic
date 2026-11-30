@@ -15,6 +15,8 @@ export type PublicRoute =
   | 'faq'
   | 'terms'
   | 'privacy'
+  | 'refund-policy'
+  | 'disclaimer'
   | 'checkout'
   | 'dashboard'
   | 'admin';
@@ -42,6 +44,14 @@ export const TopNav: React.FC<TopNavProps> = ({
     { label: 'About', route: 'about' },
     { label: 'Support', route: 'support' },
     { label: 'Contact', route: 'contact' },
+  ];
+
+  const mobilePolicyItems: Array<{ label: string; route: PublicRoute }> = [
+    { label: 'FAQ', route: 'faq' },
+    { label: 'Refund Policy', route: 'refund-policy' },
+    { label: 'Disclaimer', route: 'disclaimer' },
+    { label: 'Privacy Policy', route: 'privacy' },
+    { label: 'Terms & Conditions', route: 'terms' },
   ];
 
   const handleLinkClick = (route: PublicRoute) => {
@@ -125,7 +135,7 @@ export const TopNav: React.FC<TopNavProps> = ({
             type="button"
             aria-label="Toggle navigation menu"
             onClick={() => setMobileMenuOpen((v) => !v)}
-            className="md:hidden p-2 rounded-lg text-[#0B1530] hover:bg-slate-100 cursor-pointer"
+            className="md:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-lg text-[#0B1530] hover:bg-slate-100 cursor-pointer"
           >
             {mobileMenuOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
           </button>
@@ -149,6 +159,27 @@ export const TopNav: React.FC<TopNavProps> = ({
               {item.label}
             </button>
           ))}
+          <div className="pt-2 mt-2 border-t border-slate-100">
+            <div className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              Help &amp; Policies
+            </div>
+            <div className="grid grid-cols-2 gap-1">
+              {mobilePolicyItems.map((item) => (
+                <button
+                  key={item.route}
+                  type="button"
+                  onClick={() => handleLinkClick(item.route)}
+                  className={`text-left px-3 py-2 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+                    currentRoute === item.route
+                      ? 'bg-[#4F1CEB]/10 text-[#4F1CEB] font-semibold'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
       )}
     </header>
