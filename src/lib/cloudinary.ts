@@ -115,6 +115,14 @@ export async function uploadImageToCloudinary(params: {
 
       const cloudMsg =
         parsed?.error?.message || `Cloudinary upload failed (HTTP ${xhr.status}).`;
+      if (/invalid\s+cloud_name/i.test(cloudMsg)) {
+        reject(
+          new Error(
+            `${cloudMsg}. Ask the administrator to update the Cloudinary Cloud Name in Admin Panel -> Cloudinary Setup or Environment Secrets.`
+          )
+        );
+        return;
+      }
       reject(new Error(cloudMsg));
     };
 

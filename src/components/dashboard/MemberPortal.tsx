@@ -22,117 +22,30 @@ import {
   Menu,
   X,
   Shield,
-  Camera,
   Trash2,
 } from 'lucide-react';
 import { api } from '../../services/api';
 import {
   AUTHORIZED_ADMIN_EMAIL,
   applyCachedFirestoreProfile,
-  deleteProfilePictureByUrl,
   hasSyncedFirestoreProfile,
   loadOrSyncUserProfileWithFirestore,
   saveUserProfileToFirestore,
-  uploadProfilePicture,
 } from '../../lib/firebase';
+import { normalizeAvatarConfig } from '../../lib/avatarPresets';
+import { getSafeExternalUrl, getSafeMediaSrc } from '../../lib/urlSafety';
 import { BrandLogo } from '../common/BrandLogo';
+import { ConfirmDialog } from '../common/ConfirmDialog';
 import { UserAvatar } from '../common/UserAvatar';
+import { AvatarCustomizer } from './AvatarCustomizer';
 import type {
+  AvatarConfig,
   Course,
   MemberOverviewResponse,
   Package,
   PublicCatalogResponse,
   UserProfile,
 } from '../../types/savvvn';
-
-function isAcceptedProfileImage(file: File): boolean {
-  const mime = (file.type || '').toLowerCase().trim();
-  if (
-    mime === 'image/jpeg' ||
-    mime === 'image/jpg' ||
-    mime === 'image/png' ||
-    mime === 'image/webp'
-  ) {
-    return true;
-  }
-  if (!mime || mime === 'application/octet-stream') {
-    return /\.(jpe?g|png|webp)$/i.test(file.name || '');
-  }
-  return false;
-}
-
-function prepareProfileAvatarImage(
-  file: File
-): Promise<{ blob: Blob; mimeType: string; dataUrl: string }> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error('Could not read selected image file'));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error('Unsupported or corrupted image file'));
-      img.onload = () => {
-        const maxSize = 512;
-        const scale = Math.min(1, maxSize / Math.max(img.width || 1, img.height || 1));
-        const width = Math.max(1, Math.round(img.width * scale));
-        const height = Math.max(1, Math.round(img.height * scale));
-        const canvas = document.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) {
-          reject(new Error('Could not initialize image processor'));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, width, height);
-
-        const lowerType = (file.type || '').toLowerCase().trim();
-        const lowerName = (file.name || '').toLowerCase();
-        const mimeType =
-          lowerType === 'image/png' || (!lowerType && lowerName.endsWith('.png'))
-            ? 'image/png'
-            : lowerType === 'image/webp' || (!lowerType && lowerName.endsWith('.webp'))
-            ? 'image/webp'
-            : 'image/jpeg';
-
-        canvas.toBlob(
-          (blob) => {
-            if (!blob) {
-              canvas.toBlob(
-                (fallbackBlob) => {
-                  if (!fallbackBlob) {
-                    reject(new Error('Could not prepare image for upload'));
-                    return;
-                  }
-                  resolve({
-                    blob: fallbackBlob,
-                    mimeType: 'image/jpeg',
-                    dataUrl: canvas.toDataURL('image/jpeg', 0.86),
-                  });
-                },
-                'image/jpeg',
-                0.86
-              );
-              return;
-            }
-            const actualMime =
-              blob.type === 'image/png' || blob.type === 'image/webp' || blob.type === 'image/jpeg'
-                ? blob.type
-                : mimeType;
-            resolve({
-              blob,
-              mimeType: actualMime,
-              dataUrl: canvas.toDataURL(actualMime, 0.86),
-            });
-          },
-          mimeType,
-          0.86
-        );
-      };
-      img.src = String(reader.result);
-    };
-    reader.readAsDataURL(file);
-  });
-}
 
 type MemberTab =
   | 'dashboard'
@@ -156,6 +69,7 @@ interface MemberPortalProps {
   onOpenAdmin: () => void;
   onGoPublicHome: () => void;
   onLogout: () => Promise<void>;
+  onDeleteAccount?: () => Promise<void>;
 }
 
 const MiniSalesChart: React.FC<{ data: Array<{ label: string; amount: number }> }> = ({
@@ -212,6 +126,7 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
   onOpenAdmin,
   onGoPublicHome,
   onLogout,
+  onDeleteAccount,
 }) => {
   const [tab, setTab] = useState<MemberTab>('dashboard');
   const [overview, setOverview] = useState<MemberOverviewResponse | null>(null);
@@ -220,10 +135,21 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [notifOpen, setNotifOpen] = useState(false);
 
-  // Course viewer state
+  // Course viewer state (server-verified ownership + lesson video resolution)
   const [courseFilter, setCourseFilter] = useState('All');
   const [activeCourse, setActiveCourse] = useState<Course | null>(null);
   const [activeLessonIndex, setActiveLessonIndex] = useState(0);
+  const [verifiedLessonVideo, setVerifiedLessonVideo] = useState<{
+    key: string;
+    url: string;
+    loading: boolean;
+    error: string | null;
+  }>({ key: '', url: '', loading: false, error: null });
+
+  // Account deletion confirmation state
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   // Leaderboard filter
   const [lbRange, setLbRange] = useState<'days7' | 'days30' | 'allTime'>('days7');
@@ -237,16 +163,15 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
   const [wdBusy, setWdBusy] = useState(false);
   const [wdMsg, setWdMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // Profile form
+  // Profile & 3D Avatar form
   const [profName, setProfName] = useState(user.displayName);
   const [profPhone, setProfPhone] = useState(user.phone || '');
   const [profUpi, setProfUpi] = useState(user.upiId || '');
-  const [stagedAvatarBlob, setStagedAvatarBlob] = useState<Blob | null>(null);
-  const [stagedAvatarMime, setStagedAvatarMime] = useState<string>('image/jpeg');
-  const [stagedAvatarPreview, setStagedAvatarPreview] = useState<string>('');
-  const [stagedAvatarRemove, setStagedAvatarRemove] = useState(false);
-  const [avatarUploadProgress, setAvatarUploadProgress] = useState<number | null>(null);
-  const [savedPhotoLoadError, setSavedPhotoLoadError] = useState(false);
+  const [avatarDraft, setAvatarDraft] = useState<AvatarConfig>(() =>
+    normalizeAvatarConfig(user.avatarConfig, user.uid)
+  );
+  const [avatarSaving, setAvatarSaving] = useState(false);
+  const [avatarMsg, setAvatarMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [profBusy, setProfBusy] = useState(false);
   const [profMsg, setProfMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
@@ -268,6 +193,7 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
       setProfName(immediateUser.displayName);
       setProfPhone(immediateUser.phone || '');
       setProfUpi(immediateUser.upiId || '');
+      setAvatarDraft(normalizeAvatarConfig(immediateUser.avatarConfig, immediateUser.uid));
       if (immediateUser.upiId && !wdUpi) setWdUpi(immediateUser.upiId);
       setLoading(false);
 
@@ -280,6 +206,7 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
             setProfName(syncedUser.displayName);
             setProfPhone(syncedUser.phone || '');
             setProfUpi(syncedUser.upiId || '');
+            setAvatarDraft(normalizeAvatarConfig(syncedUser.avatarConfig, syncedUser.uid));
           }
         );
       }
@@ -293,28 +220,52 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
     loadOverview();
   }, []);
 
-  useEffect(() => {
-    setSavedPhotoLoadError(false);
-  }, [overview?.user.photoURL, user.photoURL]);
-
   const copyText = (key: string, text: string) => {
     navigator.clipboard.writeText(text);
     setCopiedKey(key);
     setTimeout(() => setCopiedKey(null), 2000);
   };
 
-  const unlockedCourseIds = new Set<string>();
-  for (const pkgId of overview?.user.unlockedPackageIds || user.unlockedPackageIds || []) {
-    catalog.packageCourses
-      .filter((pc) => pc.packageId === pkgId)
-      .forEach((pc) => unlockedCourseIds.add(pc.courseId));
-  }
-
-  const unlockedCourses = catalog.courses.filter((c) => unlockedCourseIds.has(c.id));
-  const courseCategories = ['All', ...Array.from(new Set(catalog.courses.map((c) => c.category)))];
+  const unlockedCourses = overview?.unlockedCourses || [];
+  const courseCategories = ['All', ...Array.from(new Set(unlockedCourses.map((c) => c.category)))];
   const filteredCourses = unlockedCourses.filter(
     (c) => courseFilter === 'All' || c.category === courseFilter
   );
+
+  // Verify lesson entitlement with backend whenever user views an unlocked lesson
+  const currentLesson = activeCourse?.lessons?.[activeLessonIndex];
+  const currentLessonKey =
+    activeCourse && currentLesson ? `${activeCourse.id}:${currentLesson.id}` : '';
+
+  useEffect(() => {
+    if (!activeCourse || !currentLesson) {
+      setVerifiedLessonVideo({ key: '', url: '', loading: false, error: null });
+      return;
+    }
+    let cancelled = false;
+    const key = `${activeCourse.id}:${currentLesson.id}`;
+    setVerifiedLessonVideo({ key, url: '', loading: true, error: null });
+    void api
+      .getLessonVideo(activeCourse.id, currentLesson.id)
+      .then((res) => {
+        if (cancelled) return;
+        const safeUrl = getSafeExternalUrl(res.videoUrl) || '';
+        setVerifiedLessonVideo({ key, url: safeUrl, loading: false, error: null });
+      })
+      .catch((err: any) => {
+        if (cancelled) return;
+        setVerifiedLessonVideo({
+          key,
+          url: '',
+          loading: false,
+          error: err?.message || 'Unable to verify video access.',
+        });
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeCourse, currentLesson?.id]);
 
   const originUrl = typeof window !== 'undefined' ? window.location.origin : '';
   const refCode = overview?.user.referralCode || user.referralCode;
@@ -352,90 +303,63 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
     }
   };
 
-  const handleProfilePhotoSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-    setProfMsg(null);
-    if (!isAcceptedProfileImage(file)) {
-      setProfMsg({ type: 'err', text: 'Please select a valid JPG, PNG, or WebP image.' });
-      return;
-    }
-    if (file.size > 10 * 1024 * 1024) {
-      setProfMsg({ type: 'err', text: 'Selected image must be smaller than 10 MB.' });
-      return;
-    }
+  const handleSaveAvatarOnly = async () => {
+    setAvatarSaving(true);
+    setAvatarMsg(null);
+    const normalizedAvatar = normalizeAvatarConfig(avatarDraft, user.uid);
+    const baseUser = overview?.user || user;
     try {
-      const prepared = await prepareProfileAvatarImage(file);
-      setStagedAvatarBlob(prepared.blob);
-      setStagedAvatarMime(prepared.mimeType);
-      setStagedAvatarPreview(prepared.dataUrl);
-      setStagedAvatarRemove(false);
-      setSavedPhotoLoadError(false);
+      const res = await api.updateProfile({
+        displayName: (profName || baseUser.displayName).trim(),
+        phone: (profPhone ?? baseUser.phone ?? '').trim(),
+        upiId: (profUpi ?? baseUser.upiId ?? '').trim(),
+        avatarConfig: normalizedAvatar,
+      });
+
+      const mergedSavedUser: UserProfile = {
+        ...res.user,
+        avatarConfig: normalizedAvatar,
+      };
+
+      await saveUserProfileToFirestore(mergedSavedUser);
+      setOverview((prev) => (prev ? { ...prev, user: mergedSavedUser } : prev));
+      onRefreshUser(mergedSavedUser);
+      setAvatarDraft(normalizedAvatar);
+      setAvatarMsg({ type: 'ok', text: '3D avatar saved to your profile.' });
     } catch (err: any) {
-      setProfMsg({ type: 'err', text: err?.message || 'Could not process image.' });
+      setAvatarMsg({ type: 'err', text: err?.message || 'Failed to save 3D avatar.' });
+    } finally {
+      setAvatarSaving(false);
     }
   };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setProfBusy(true);
-    setAvatarUploadProgress(null);
     setProfMsg(null);
-    const previousPhotoUrl = overview?.user.photoURL || user.photoURL || '';
+    const normalizedAvatar = normalizeAvatarConfig(avatarDraft, user.uid);
     try {
-      let nextPhotoUrl: string | undefined = undefined;
-      let nextPhotoRemoved: boolean | undefined = undefined;
-
-      if (stagedAvatarRemove) {
-        nextPhotoUrl = '';
-        nextPhotoRemoved = true;
-      } else if (stagedAvatarBlob) {
-        setAvatarUploadProgress(0);
-        nextPhotoUrl = await uploadProfilePicture(
-          user.uid,
-          stagedAvatarBlob,
-          stagedAvatarMime,
-          (pct) => setAvatarUploadProgress(pct)
-        );
-        nextPhotoRemoved = false;
-      }
-
       const res = await api.updateProfile({
         displayName: profName.trim(),
         phone: profPhone.trim(),
         upiId: profUpi.trim(),
-        ...(nextPhotoUrl !== undefined ? { photoURL: nextPhotoUrl } : {}),
-        ...(nextPhotoRemoved !== undefined ? { photoRemoved: nextPhotoRemoved } : {}),
+        avatarConfig: normalizedAvatar,
       });
 
       const mergedSavedUser: UserProfile = {
         ...res.user,
-        ...(nextPhotoUrl !== undefined ? { photoURL: nextPhotoUrl } : {}),
-        ...(nextPhotoRemoved !== undefined ? { photoRemoved: nextPhotoRemoved } : {}),
+        avatarConfig: normalizedAvatar,
       };
 
       await saveUserProfileToFirestore(mergedSavedUser);
-
-      if (
-        previousPhotoUrl &&
-        (stagedAvatarRemove || (nextPhotoUrl && nextPhotoUrl !== previousPhotoUrl))
-      ) {
-        await deleteProfilePictureByUrl(previousPhotoUrl);
-      }
-
-      setStagedAvatarBlob(null);
-      setStagedAvatarPreview('');
-      setStagedAvatarRemove(false);
-      setSavedPhotoLoadError(false);
+      setOverview((prev) => (prev ? { ...prev, user: mergedSavedUser } : prev));
       onRefreshUser(mergedSavedUser);
-      setProfMsg({ type: 'ok', text: 'Profile and photo updated.' });
+      setProfMsg({ type: 'ok', text: 'Profile, UPI details, and 3D avatar updated.' });
       await loadOverview();
     } catch (err: any) {
       setProfMsg({ type: 'err', text: err?.message || 'Profile update failed' });
     } finally {
       setProfBusy(false);
-      setAvatarUploadProgress(null);
     }
   };
 
@@ -478,7 +402,6 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
   };
 
   const activeUser = overview?.user || user;
-  const activePhotoUrl = activeUser.photoURL || '';
   const canOpenAdmin =
     user.role === 'admin' && user.email.trim().toLowerCase() === AUTHORIZED_ADMIN_EMAIL;
 
@@ -665,10 +588,10 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
               className="flex items-center gap-2 text-left cursor-pointer"
             >
               <UserAvatar
-                src={activePhotoUrl}
+                avatarConfig={activeUser.avatarConfig}
+                uid={activeUser.uid}
                 name={activeUser.displayName}
-                className="w-8 h-8 rounded-full object-cover border border-slate-200 shrink-0"
-                fallbackClassName="w-8 h-8 rounded-full bg-[#0B1E36] text-white text-xs font-bold flex items-center justify-center shrink-0"
+                className="w-8 h-8 rounded-full border border-slate-200 shrink-0"
               />
               <span className="hidden sm:inline text-sm font-medium text-[#0B1E36] truncate max-w-[140px]">
                 {activeUser.displayName}
@@ -702,10 +625,10 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
                   <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                     <div className="flex items-center gap-4">
                       <UserAvatar
-                        src={activePhotoUrl}
+                        avatarConfig={overview.user.avatarConfig}
+                        uid={overview.user.uid}
                         name={overview.user.displayName}
-                        className="w-12 h-12 rounded-full object-cover border border-slate-200 shrink-0"
-                        fallbackClassName="w-12 h-12 rounded-full bg-[#0B1E36] text-white text-base font-bold flex items-center justify-center shrink-0"
+                        className="w-14 h-14 rounded-full border-2 border-slate-200 shrink-0"
                       />
                       <div>
                         <div className="text-xs text-slate-500">
@@ -872,9 +795,17 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
                                 <p className="text-xs text-slate-300 mt-1 max-w-md">
                                   {activeCourse.lessons[activeLessonIndex].summary}
                                 </p>
-                                {activeCourse.lessons[activeLessonIndex].videoUrl && (
+                                {verifiedLessonVideo.key === currentLessonKey && verifiedLessonVideo.loading ? (
+                                  <span className="mt-4 text-xs text-teal-200">
+                                    Verifying package access...
+                                  </span>
+                                ) : verifiedLessonVideo.key === currentLessonKey && verifiedLessonVideo.error ? (
+                                  <span className="mt-4 px-3 py-1.5 rounded-lg bg-red-900/50 border border-red-400/40 text-xs text-red-100">
+                                    {verifiedLessonVideo.error}
+                                  </span>
+                                ) : verifiedLessonVideo.key === currentLessonKey && verifiedLessonVideo.url ? (
                                   <a
-                                    href={activeCourse.lessons[activeLessonIndex].videoUrl}
+                                    href={verifiedLessonVideo.url}
                                     target="_blank"
                                     rel="noopener noreferrer"
                                     className="mt-4 px-4 py-2 rounded-lg bg-[#0D9488] text-white text-xs font-semibold inline-flex items-center gap-1.5"
@@ -882,6 +813,10 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
                                     <span>Open Lesson Video</span>
                                     <ExternalLink className="w-3.5 h-3.5" />
                                   </a>
+                                ) : (
+                                  <span className="mt-4 text-xs text-slate-400">
+                                    Lesson video link is not uploaded yet.
+                                  </span>
                                 )}
                               </div>
                               <div className="text-sm text-slate-600">
@@ -961,12 +896,21 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
                               className="bg-white border border-slate-200 rounded-xl overflow-hidden flex flex-col justify-between"
                             >
                               <div>
-                                <img
-                                  src={course.thumbnail}
-                                  alt={course.title}
-                                  referrerPolicy="no-referrer"
-                                  className="w-full h-44 object-cover"
-                                />
+                                {(() => {
+                                  const safeThumb = getSafeMediaSrc(course.thumbnail);
+                                  return safeThumb ? (
+                                    <img
+                                      src={safeThumb}
+                                      alt={course.title}
+                                      referrerPolicy="no-referrer"
+                                      className="w-full h-44 object-cover"
+                                    />
+                                  ) : (
+                                    <div className="w-full h-44 bg-slate-100 flex items-center justify-center text-xs text-slate-400">
+                                      Course Preview
+                                    </div>
+                                  );
+                                })()}
                                 <div className="p-5 space-y-1.5">
                                   <div className="text-xs text-slate-500">
                                     {course.category} · {course.lessons.length} Lessons
@@ -1212,10 +1156,10 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
                               #{idx + 1}
                             </span>
                             <UserAvatar
-                              src={entry.photoURL}
+                              avatarConfig={entry.avatarConfig}
+                              uid={entry.uid}
                               name={entry.displayName}
-                              className="w-9 h-9 rounded-full object-cover border border-slate-200 shrink-0"
-                              fallbackClassName="w-9 h-9 rounded-full bg-slate-100 text-[#0B1E36] text-xs font-bold flex items-center justify-center shrink-0"
+                              className="w-9 h-9 rounded-full border border-slate-200 shrink-0"
                             />
                             <div>
                               <div className="font-semibold text-sm text-[#0B1E36]">
@@ -1531,22 +1475,32 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
                   </h2>
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
                     {[
-                      { label: 'Instagram', url: catalog.settings.instagramUrl },
-                      { label: 'YouTube', url: catalog.settings.youtubeUrl },
-                      { label: 'Telegram', url: catalog.settings.telegramUrl },
-                      { label: 'WhatsApp', url: catalog.settings.whatsappUrl },
-                    ].map((ch) => (
-                      <a
-                        key={ch.label}
-                        href={ch.url || '#'}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="p-5 rounded-xl border border-slate-200 hover:border-[#0D9488] flex items-center justify-between text-sm font-semibold text-[#0B1E36] transition-colors"
-                      >
-                        <span>{ch.label}</span>
-                        <ExternalLink className="w-4 h-4 text-[#0D9488]" />
-                      </a>
-                    ))}
+                      { label: 'Instagram', url: getSafeExternalUrl(catalog.settings.instagramUrl) },
+                      { label: 'YouTube', url: getSafeExternalUrl(catalog.settings.youtubeUrl) },
+                      { label: 'Telegram', url: getSafeExternalUrl(catalog.settings.telegramUrl) },
+                      { label: 'WhatsApp', url: getSafeExternalUrl(catalog.settings.whatsappUrl) },
+                    ].map((ch) =>
+                      ch.url ? (
+                        <a
+                          key={ch.label}
+                          href={ch.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="p-5 rounded-xl border border-slate-200 hover:border-[#0D9488] flex items-center justify-between text-sm font-semibold text-[#0B1E36] transition-colors"
+                        >
+                          <span>{ch.label}</span>
+                          <ExternalLink className="w-4 h-4 text-[#0D9488]" />
+                        </a>
+                      ) : (
+                        <div
+                          key={ch.label}
+                          className="p-5 rounded-xl border border-slate-200 bg-slate-50 flex items-center justify-between text-sm font-medium text-slate-400"
+                        >
+                          <span>{ch.label}</span>
+                          <span className="text-[11px]">Coming Soon</span>
+                        </div>
+                      )
+                    )}
                   </div>
                 </div>
               )}
@@ -1625,169 +1579,126 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
 
               {/* TAB: PROFILE */}
               {tab === 'profile' && (
-                <form
-                  onSubmit={handleSaveProfile}
-                  className="max-w-xl bg-white border border-slate-200 rounded-xl p-6 space-y-5"
-                >
-                  <h2 className="font-display text-lg font-bold text-[#0B1E36]">
-                    Member Profile & UPI Payout Details
-                  </h2>
+                <div className="space-y-6 max-w-4xl">
+                  <AvatarCustomizer
+                    savedConfig={activeUser.avatarConfig}
+                    uid={activeUser.uid}
+                    displayName={profName || activeUser.displayName}
+                    draft={avatarDraft}
+                    onChange={(next) => {
+                      setAvatarDraft(next);
+                      setAvatarMsg(null);
+                    }}
+                    onSaveAvatar={handleSaveAvatarOnly}
+                    saving={avatarSaving || profBusy}
+                    statusMsg={avatarMsg}
+                  />
 
-                  {/* Profile Picture Uploader */}
-                  {(() => {
-                    const previewSrc = stagedAvatarRemove
-                      ? ''
-                      : stagedAvatarPreview || activePhotoUrl;
-                    return (
-                      <div className="flex flex-col sm:flex-row sm:items-center gap-4 p-4 rounded-xl bg-slate-50 border border-slate-200">
-                        <div className="relative shrink-0 w-20 h-20">
-                          <UserAvatar
-                            src={previewSrc}
-                            name={profName || activeUser.displayName}
-                            className="w-20 h-20 rounded-full object-cover border-2 border-white shadow-xs"
-                            fallbackClassName="w-20 h-20 rounded-full bg-[#0B1E36] text-white text-2xl font-bold flex items-center justify-center border-2 border-white shadow-xs"
-                            onImageError={() => {
-                              if (!stagedAvatarPreview && !stagedAvatarRemove && activePhotoUrl) {
-                                setSavedPhotoLoadError(true);
-                              }
-                            }}
-                          />
-                        </div>
-
-                        <div className="flex-1 space-y-2">
-                          <div>
-                            <div className="text-sm font-semibold text-[#0B1E36]">Profile Picture</div>
-                            <p className="text-xs text-slate-500">
-                              Upload from mobile gallery, camera, or computer (JPG, PNG, WebP).
-                            </p>
-                          </div>
-
-                          <div className="flex flex-wrap items-center gap-2">
-                            <label className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[#0B1E36] hover:bg-[#132f53] text-white text-xs font-semibold cursor-pointer">
-                              <Camera className="w-3.5 h-3.5" />
-                              <span>{previewSrc ? 'Replace Photo' : 'Upload Photo'}</span>
-                              <input
-                                type="file"
-                                accept="image/jpeg,image/png,image/webp,image/*"
-                                onChange={handleProfilePhotoSelect}
-                                className="sr-only"
-                              />
-                            </label>
-
-                            {previewSrc && (
-                              <button
-                                type="button"
-                                disabled={profBusy}
-                                onClick={() => {
-                                  setStagedAvatarBlob(null);
-                                  setStagedAvatarPreview('');
-                                  setStagedAvatarRemove(true);
-                                  setSavedPhotoLoadError(false);
-                                  setProfMsg(null);
-                                }}
-                                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-600 text-xs font-semibold cursor-pointer disabled:opacity-60"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                                <span>Remove</span>
-                              </button>
-                            )}
-
-                            {(stagedAvatarPreview || stagedAvatarRemove) && (
-                              <button
-                                type="button"
-                                disabled={profBusy}
-                                onClick={() => {
-                                  setStagedAvatarBlob(null);
-                                  setStagedAvatarPreview('');
-                                  setStagedAvatarRemove(false);
-                                }}
-                                className="px-2.5 py-2 text-xs font-medium text-slate-600 hover:text-[#0B1E36] cursor-pointer disabled:opacity-60"
-                              >
-                                Cancel
-                              </button>
-                            )}
-                          </div>
-
-                          {profBusy && avatarUploadProgress !== null && (
-                            <div className="space-y-1">
-                              <div className="text-[11px] font-medium text-[#0B1E36]">
-                                Uploading profile picture to Cloudinary ({avatarUploadProgress}%)...
-                              </div>
-                              <div className="w-full max-w-[240px] h-1.5 rounded-full bg-slate-200 overflow-hidden">
-                                <div
-                                  className="h-full bg-[#0D9488] transition-all duration-200"
-                                  style={{ width: `${avatarUploadProgress}%` }}
-                                />
-                              </div>
-                            </div>
-                          )}
-
-                          {!profBusy && stagedAvatarPreview && (
-                            <div className="text-[11px] font-medium text-[#0D9488]">
-                              Preview ready — click Save Profile to upload and apply.
-                            </div>
-                          )}
-                          {!profBusy && stagedAvatarRemove && (
-                            <div className="text-[11px] font-medium text-amber-700">
-                              Photo will be removed when you click Save Profile.
-                            </div>
-                          )}
-                          {!profBusy && !stagedAvatarPreview && !stagedAvatarRemove && savedPhotoLoadError && (
-                            <div className="text-[11px] font-medium text-red-600">
-                              Your saved profile picture URL could not be loaded. Upload a replacement photo and click Save Profile.
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })()}
-
-                  <div className="text-xs text-slate-500">
-                    Email: <strong className="text-[#0B1E36]">{user.email}</strong> · Code:{' '}
-                    <span className="font-mono-num font-semibold">{refCode}</span>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
-                    <input
-                      type="text"
-                      required
-                      value={profName}
-                      onChange={(e) => setProfName(e.target.value)}
-                      className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:border-[#0D9488]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Phone Number</label>
-                    <input
-                      type="tel"
-                      value={profPhone}
-                      onChange={(e) => setProfPhone(e.target.value)}
-                      className="w-full px-3.5 py-2 rounded-lg border border-slate-300 font-mono-num text-sm focus:outline-none focus:border-[#0D9488]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 mb-1">Saved Payout UPI ID</label>
-                    <input
-                      type="text"
-                      value={profUpi}
-                      onChange={(e) => setProfUpi(e.target.value)}
-                      placeholder="username@upi"
-                      className="w-full px-3.5 py-2 rounded-lg border border-slate-300 font-mono-num text-sm focus:outline-none focus:border-[#0D9488]"
-                    />
-                  </div>
-                  {profMsg && (
-                    <div className={`text-xs ${profMsg.type === 'ok' ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>
-                      {profMsg.text}
-                    </div>
-                  )}
-                  <button
-                    type="submit"
-                    disabled={profBusy}
-                    className="px-5 py-2.5 rounded-lg bg-[#0B1E36] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+                  <form
+                    onSubmit={handleSaveProfile}
+                    className="max-w-xl bg-white border border-slate-200 rounded-xl p-6 space-y-5"
                   >
-                    {profBusy ? 'Saving...' : 'Save Profile'}
-                  </button>
-                </form>
+                    <h2 className="font-display text-lg font-bold text-[#0B1E36]">
+                      Member Profile & UPI Payout Details
+                    </h2>
+
+                    <div className="text-xs text-slate-500">
+                      Email: <strong className="text-[#0B1E36]">{user.email}</strong> · Code:{' '}
+                      <span className="font-mono-num font-semibold">{refCode}</span>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
+                      <input
+                        type="text"
+                        required
+                        value={profName}
+                        onChange={(e) => setProfName(e.target.value)}
+                        className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm focus:outline-none focus:border-[#0D9488]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">Phone Number</label>
+                      <input
+                        type="tel"
+                        value={profPhone}
+                        onChange={(e) => setProfPhone(e.target.value)}
+                        className="w-full px-3.5 py-2 rounded-lg border border-slate-300 font-mono-num text-sm focus:outline-none focus:border-[#0D9488]"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 mb-1">Saved Payout UPI ID</label>
+                      <input
+                        type="text"
+                        value={profUpi}
+                        onChange={(e) => setProfUpi(e.target.value)}
+                        placeholder="username@upi"
+                        className="w-full px-3.5 py-2 rounded-lg border border-slate-300 font-mono-num text-sm focus:outline-none focus:border-[#0D9488]"
+                      />
+                    </div>
+                    {profMsg && (
+                      <div className={`text-xs ${profMsg.type === 'ok' ? 'text-[#16A34A]' : 'text-[#DC2626]'}`}>
+                        {profMsg.text}
+                      </div>
+                    )}
+                    <button
+                      type="submit"
+                      disabled={profBusy || avatarSaving}
+                      className="px-5 py-2.5 rounded-lg bg-[#0B1E36] text-white text-sm font-semibold cursor-pointer disabled:opacity-60"
+                    >
+                      {profBusy ? 'Saving...' : 'Save Profile'}
+                    </button>
+                  </form>
+
+                  {/* Account Security & Data Privacy Controls */}
+                  <div className="max-w-xl bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+                    <div className="flex items-start gap-3">
+                      <div className="w-9 h-9 rounded-lg bg-[#EEF2FF] text-[#0B1E36] flex items-center justify-center shrink-0">
+                        <Shield className="w-4 h-4" />
+                      </div>
+                      <div>
+                        <h3 className="font-display text-base font-bold text-[#0B1E36]">
+                          Account Security & Data Privacy
+                        </h3>
+                        <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                          Your profile, UPI payment references, wallet balance, commissions, and unlocked courses are strictly private to your verified Google account.
+                        </p>
+                      </div>
+                    </div>
+
+                    {deleteError && (
+                      <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2">
+                        <AlertCircle className="w-4 h-4 shrink-0" />
+                        <span>{deleteError}</span>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+                      <button
+                        type="button"
+                        onClick={onLogout}
+                        className="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-[#0B1E36] inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        <span>Sign Out</span>
+                      </button>
+
+                      {onDeleteAccount &&
+                        user.email.trim().toLowerCase() !== AUTHORIZED_ADMIN_EMAIL && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDeleteError(null);
+                              setDeleteConfirmOpen(true);
+                            }}
+                            className="px-4 py-2 rounded-lg border border-red-200 bg-red-50/70 hover:bg-red-100 text-xs font-semibold text-red-700 inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            <span>Delete My Account</span>
+                          </button>
+                        )}
+                    </div>
+                  </div>
+                </div>
               )}
             </>
           )}
@@ -1815,6 +1726,31 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
           </button>
         ))}
       </nav>
+
+      <ConfirmDialog
+        open={deleteConfirmOpen}
+        title="Delete your SavvvnLab account?"
+        message="This will permanently remove your profile, notifications, and support tickets and log you out immediately. This action cannot be undone."
+        confirmLabel="Yes, Delete Account"
+        cancelLabel="No, Keep Account"
+        tone="danger"
+        busy={deleteBusy}
+        onConfirm={async () => {
+          if (!onDeleteAccount) return;
+          setDeleteBusy(true);
+          setDeleteError(null);
+          try {
+            await onDeleteAccount();
+            setDeleteConfirmOpen(false);
+          } catch (err: any) {
+            setDeleteError(err?.message || 'Unable to delete account right now.');
+            setDeleteConfirmOpen(false);
+          } finally {
+            setDeleteBusy(false);
+          }
+        }}
+        onCancel={() => setDeleteConfirmOpen(false)}
+      />
     </div>
   );
 };

@@ -27,18 +27,26 @@ import {
   X,
   Download,
   Eye,
+  Cloud,
 } from 'lucide-react';
 import { api } from '../../services/api';
 import { AUTHORIZED_ADMIN_EMAIL } from '../../lib/firebase';
+import { getSafeExternalUrl } from '../../lib/urlSafety';
 import { BrandLogo } from '../common/BrandLogo';
+import { ConfirmDialog } from '../common/ConfirmDialog';
 import { UserAvatar } from '../common/UserAvatar';
 import {
   AdminPackagesManager,
   AdminCoursesAndMappingManager,
   AdminSettingsPanels,
   AdminCommunicationAndSecurity,
+  AdminCloudinarySettings,
 } from './AdminCatalogAndSettings';
-import type { AdminOverviewResponse, UserProfile } from '../../types/savvvn';
+import type {
+  AdminOverviewResponse,
+  CloudinaryStatusResponse,
+  UserProfile,
+} from '../../types/savvvn';
 
 type AdminTab =
   | 'dashboard'
@@ -60,6 +68,7 @@ type AdminTab =
   | 'website_settings'
   | 'upi_settings'
   | 'commission_settings'
+  | 'cloudinary_settings'
   | 'admin_security'
   | 'audit_logs';
 
@@ -91,6 +100,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [payoutRefs, setPayoutRefs] = useState<Record<string, string>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [lbRange, setLbRange] = useState<'days7' | 'days30' | 'allTime'>('allTime');
+  const [cloudinaryStatus, setCloudinaryStatus] = useState<CloudinaryStatusResponse | null>(null);
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    tone: 'danger' | 'primary';
+    action: () => Promise<void>;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   const isAuthorizedAdmin =
     user.role === 'admin' && user.email.trim().toLowerCase() === AUTHORIZED_ADMIN_EMAIL;
@@ -104,8 +122,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await api.getAdminOverview();
+      const [res, cloudRes] = await Promise.all([
+        api.getAdminOverview(),
+        api.getCloudinaryStatus().catch(() => null),
+      ]);
       setData(res);
+      if (cloudRes) setCloudinaryStatus(cloudRes);
     } catch (err: any) {
       setError(err?.message || 'Failed to load admin overview');
     } finally {
@@ -142,6 +164,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     { id: 'website_settings', label: 'Website Settings', icon: <Globe className="w-4 h-4" /> },
     { id: 'upi_settings', label: 'UPI Settings', icon: <QrCode className="w-4 h-4" /> },
     { id: 'commission_settings', label: 'Commission Settings', icon: <Sliders className="w-4 h-4" /> },
+    { id: 'cloudinary_settings', label: 'Cloudinary Setup', icon: <Cloud className="w-4 h-4" /> },
     { id: 'admin_security', label: 'Admin Security', icon: <Lock className="w-4 h-4" /> },
     { id: 'audit_logs', label: 'Audit Logs', icon: <FileText className="w-4 h-4" /> },
   ];
@@ -323,14 +346,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
 
           <div className="flex items-center gap-2.5 text-xs text-slate-600 truncate">
-            {user.photoURL ? (
-              <UserAvatar
-                src={user.photoURL}
-                name={user.displayName}
-                className="w-7 h-7 rounded-full object-cover border border-slate-200 shrink-0"
-                fallbackClassName="w-7 h-7 rounded-full bg-[#0B1E36] text-white text-xs font-bold flex items-center justify-center shrink-0"
-              />
-            ) : null}
+            <UserAvatar
+              avatarConfig={user.avatarConfig}
+              uid={user.uid}
+              name={user.displayName}
+              className="w-7 h-7 rounded-full border border-slate-200 shrink-0"
+            />
             <span className="truncate">
               Signed in as <strong className="text-[#0B1E36]">{user.email}</strong>
             </span>
@@ -371,6 +392,48 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                       </button>
                     </div>
                   )}
+
+                  <div
+                    className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                      cloudinaryStatus?.lastTestOk === false
+                        ? 'bg-red-50 border-red-200'
+                        : cloudinaryStatus?.configured
+                        ? 'bg-white border-slate-200'
+                        : 'bg-amber-50 border-amber-200'
+                    }`}
+                  >
+                    <div className="text-xs sm:text-sm text-[#0B1E36]">
+                      <strong className="inline-flex items-center gap-1.5">
+                        <Cloud className="w-4 h-4 text-[#0D9488]" />
+                        <span>Cloudinary Media Storage:</span>
+                      </strong>{' '}
+                      {cloudinaryStatus?.lastTestOk === false ? (
+                        <span className="text-red-700">
+                          {cloudinaryStatus.lastTestError || 'Cloudinary verification failed. Update your Cloud Name, API Key, and API Secret.'}
+                        </span>
+                      ) : cloudinaryStatus?.configured ? (
+                        <span className="text-slate-600">
+                          Connected to <span className="font-mono-num font-semibold text-[#0B1E36]">{cloudinaryStatus.cloudName}</span> (
+                          {cloudinaryStatus.source === 'env' ? 'Platform Secrets' : 'Active Session'}). You can update or re-enter credentials anytime.
+                        </span>
+                      ) : (
+                        <span className="text-amber-900">
+                          Not configured yet. Enter your Cloud Name, API Key, and API Secret to enable Admin Package Cover Uploads.
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setTab('cloudinary_settings')}
+                      className="px-4 py-1.5 rounded-lg bg-[#0D9488] hover:bg-[#0f766e] text-white text-xs font-semibold shrink-0 cursor-pointer"
+                    >
+                      {cloudinaryStatus?.lastTestOk === false
+                        ? 'Fix Cloudinary Keys'
+                        : cloudinaryStatus?.configured
+                        ? 'Update Cloudinary Keys'
+                        : 'Setup Cloudinary'}
+                    </button>
+                  </div>
 
                   <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
                     <div className="bg-white border border-slate-200 rounded-xl p-5">
@@ -472,10 +535,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                 <td className="py-2 pr-4">
                                   <div className="flex items-center gap-2.5">
                                     <UserAvatar
-                                      src={m.photoURL}
+                                      avatarConfig={m.avatarConfig}
+                                      uid={m.uid}
                                       name={m.displayName}
-                                      className="w-8 h-8 rounded-full object-cover border border-slate-200 shrink-0"
-                                      fallbackClassName="w-8 h-8 rounded-full bg-slate-200 text-[#0B1E36] text-xs font-bold flex items-center justify-center shrink-0"
+                                      className="w-8 h-8 rounded-full border border-slate-200 shrink-0"
                                     />
                                     <div>
                                       <div className="font-semibold text-[#0B1E36]">{m.displayName}</div>
@@ -503,12 +566,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                   {m.email.toLowerCase() !== AUTHORIZED_ADMIN_EMAIL && (
                                     <button
                                       type="button"
-                                      onClick={async () => {
-                                        await api.updateMemberStatus(
-                                          m.uid,
-                                          m.status === 'active' ? 'suspended' : 'active'
-                                        );
-                                        await loadData();
+                                      onClick={() => {
+                                        const nextStatus = m.status === 'active' ? 'suspended' : 'active';
+                                        setConfirmState({
+                                          title:
+                                            nextStatus === 'suspended'
+                                              ? `Suspend ${m.displayName}?`
+                                              : `Activate ${m.displayName}?`,
+                                          message:
+                                            nextStatus === 'suspended'
+                                              ? `Suspending ${m.email} will immediately block dashboard, payout, and package checkout access until reactivated.`
+                                              : `Reactivating ${m.email} will restore their member portal access.`,
+                                          confirmLabel:
+                                            nextStatus === 'suspended' ? 'Yes, Suspend' : 'Yes, Activate',
+                                          tone: nextStatus === 'suspended' ? 'danger' : 'primary',
+                                          action: async () => {
+                                            await api.updateMemberStatus(m.uid, nextStatus);
+                                            await loadData();
+                                          },
+                                        });
                                       }}
                                       className="px-3 py-1 rounded border border-slate-300 text-xs font-semibold cursor-pointer"
                                     >
@@ -526,7 +602,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               )}
 
               {/* 3. PACKAGES */}
-              {tab === 'packages' && <AdminPackagesManager data={data} onReload={loadData} />}
+              {tab === 'packages' && (
+                <AdminPackagesManager
+                  data={data}
+                  onReload={loadData}
+                  onOpenCloudinarySetup={() => setTab('cloudinary_settings')}
+                />
+              )}
 
               {/* 4. COURSES & LESSONS */}
               {tab === 'courses' && <AdminCoursesAndMappingManager data={data} onReload={loadData} />}
@@ -588,15 +670,23 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                                   {o.status === 'paid' && (
                                     <button
                                       type="button"
-                                      onClick={async () => {
-                                        setBusyId(o.id);
-                                        try {
-                                          await api.refundOrder(o.id, 'Admin refund reversal');
-                                          await loadData();
-                                        } finally {
-                                          setBusyId(null);
-                                        }
-                                      }}
+                                      onClick={() =>
+                                        setConfirmState({
+                                          title: `Refund & reverse order ${o.id}?`,
+                                          message: `This will mark order ${o.id} (₹${o.amount.toLocaleString('en-IN')}) as refunded, revoke ${o.packageName} access for ${o.userEmail}, and reverse any linked referral commission.`,
+                                          confirmLabel: 'Yes, Refund & Reverse',
+                                          tone: 'danger',
+                                          action: async () => {
+                                            setBusyId(o.id);
+                                            try {
+                                              await api.refundOrder(o.id, 'Admin refund reversal');
+                                              await loadData();
+                                            } finally {
+                                              setBusyId(null);
+                                            }
+                                          },
+                                        })
+                                      }
                                       disabled={busyId === o.id}
                                       className="px-3 py-1 rounded border border-red-200 text-red-600 text-xs font-semibold cursor-pointer"
                                     >
@@ -651,20 +741,35 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                             className="bg-white border border-slate-200 rounded-xl p-5 flex flex-col md:flex-row gap-5 justify-between"
                           >
                             <div className="flex gap-4 items-start">
-                              <button
-                                type="button"
-                                onClick={() => setScreenshotModal(p.screenshotUrl)}
-                                className="w-24 h-24 rounded-lg border border-slate-200 overflow-hidden bg-slate-100 shrink-0 relative group cursor-pointer"
-                              >
-                                <img
-                                  src={p.screenshotUrl}
-                                  alt={`UTR ${p.utr}`}
-                                  className="w-full h-full object-cover"
-                                />
-                                <span className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white text-xs">
-                                  <Eye className="w-4 h-4" />
-                                </span>
-                              </button>
+                              {(() => {
+                                const safeScreenshot =
+                                  /^data:image\/(png|jpeg|jpg|webp);base64,/i.test(p.screenshotUrl || '')
+                                    ? p.screenshotUrl
+                                    : getSafeExternalUrl(p.screenshotUrl) || '';
+                                return (
+                                  <button
+                                    type="button"
+                                    disabled={!safeScreenshot}
+                                    onClick={() => safeScreenshot && setScreenshotModal(safeScreenshot)}
+                                    className="w-24 h-24 rounded-lg border border-slate-200 overflow-hidden bg-slate-100 shrink-0 relative group cursor-pointer disabled:cursor-not-allowed"
+                                  >
+                                    {safeScreenshot ? (
+                                      <>
+                                        <img
+                                          src={safeScreenshot}
+                                          alt={`UTR ${p.utr}`}
+                                          className="w-full h-full object-cover"
+                                        />
+                                        <span className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 flex items-center justify-center text-white text-xs">
+                                          <Eye className="w-4 h-4" />
+                                        </span>
+                                      </>
+                                    ) : (
+                                      <span className="text-[10px] text-slate-400">No Preview</span>
+                                    )}
+                                  </button>
+                                );
+                              })()}
 
                               <div className="space-y-1 text-xs">
                                 <div className="font-mono-num font-bold text-sm text-[#0B1E36]">
@@ -1079,12 +1184,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                     <div className="divide-y divide-slate-100">
                       {data.leaderboard[lbRange].map((e, i) => (
                         <div key={e.uid} className="py-3 flex items-center justify-between text-sm">
-                          <div>
-                            <span className="font-mono-num font-bold text-slate-400 mr-3">#{i + 1}</span>
-                            <span className="font-semibold text-[#0B1E36]">{e.displayName}</span>
-                            <span className="text-xs text-slate-500 ml-2">
-                              ({e.verifiedSales} sales)
-                            </span>
+                          <div className="flex items-center gap-3">
+                            <span className="font-mono-num font-bold text-slate-400 w-6">#{i + 1}</span>
+                            <UserAvatar
+                              avatarConfig={e.avatarConfig}
+                              uid={e.uid}
+                              name={e.displayName}
+                              className="w-8 h-8 rounded-full border border-slate-200 shrink-0"
+                            />
+                            <div>
+                              <span className="font-semibold text-[#0B1E36]">{e.displayName}</span>
+                              <span className="text-xs text-slate-500 ml-2">
+                                ({e.verifiedSales} sales)
+                              </span>
+                            </div>
                           </div>
                           <span className="font-mono-num font-bold text-[#0D9488]">
                             ₹{e.totalCommission.toLocaleString('en-IN')}
@@ -1160,6 +1273,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               {tab === 'commission_settings' && (
                 <AdminSettingsPanels data={data} onReload={loadData} mode="commission" />
               )}
+              {tab === 'cloudinary_settings' && <AdminCloudinarySettings />}
               {tab === 'admin_security' && (
                 <AdminCommunicationAndSecurity data={data} onReload={loadData} mode="security" />
               )}
@@ -1237,6 +1351,30 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={Boolean(confirmState)}
+        title={confirmState?.title || ''}
+        message={confirmState?.message || ''}
+        confirmLabel={confirmState?.confirmLabel || 'Yes, Continue'}
+        cancelLabel="No, Cancel"
+        tone={confirmState?.tone || 'primary'}
+        busy={confirmBusy}
+        onConfirm={async () => {
+          if (!confirmState) return;
+          setConfirmBusy(true);
+          try {
+            await confirmState.action();
+            setConfirmState(null);
+          } catch (err: any) {
+            setError(err?.message || 'Action could not be completed.');
+            setConfirmState(null);
+          } finally {
+            setConfirmBusy(false);
+          }
+        }}
+        onCancel={() => setConfirmState(null)}
+      />
     </div>
   );
 };

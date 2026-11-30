@@ -77,7 +77,16 @@ async function fetchPublicCatalogFromFirestore(): Promise<PublicCatalogResponse>
     throw new Error('No published packages found in Firestore.');
   }
 
-  const courses = crsSnap.docs.map((d) => ({ ...(d.data() as Course), id: d.id }));
+  const courses = crsSnap.docs.map((d) => {
+    const data = d.data() as Course;
+    return {
+      ...data,
+      id: d.id,
+      lessons: Array.isArray(data.lessons)
+        ? data.lessons.map((les) => ({ ...les, videoUrl: '' }))
+        : [],
+    };
+  });
   const packageCourses = pcSnap.docs.map((d) => ({ ...(d.data() as PackageCourse), id: d.id }));
   const rawSettings = settingsSnap.exists() ? (settingsSnap.data() as Partial<AdminSettings>) : {};
 
@@ -178,16 +187,31 @@ export const api = {
 
   getMemberOverview: () => requestJson<MemberOverviewResponse>('/api/me/overview', {}, true),
 
+  getMyCourses: () => requestJson<{ courses: Course[] }>('/api/me/courses', {}, true),
+
+  getLessonVideo: (courseId: string, lessonId: string) =>
+    requestJson<{ courseId: string; lessonId: string; lessonTitle: string; videoUrl: string }>(
+      `/api/me/courses/${encodeURIComponent(courseId)}/lessons/${encodeURIComponent(lessonId)}/video`,
+      {},
+      true
+    ),
+
   updateProfile: (payload: {
     displayName: string;
     phone: string;
     upiId: string;
-    photoURL?: string;
-    photoRemoved?: boolean;
+    avatarConfig?: import('../types/savvvn').AvatarConfig;
   }) =>
     requestJson<{ user: UserProfile }>(
       '/api/me/profile',
       { method: 'PATCH', body: JSON.stringify(payload) },
+      true
+    ),
+
+  deleteMyAccount: () =>
+    requestJson<{ success: boolean }>(
+      '/api/me/account',
+      { method: 'DELETE', body: JSON.stringify({ confirmDelete: true }) },
       true
     ),
 
@@ -353,4 +377,42 @@ export const api = {
       { method: 'PUT', body: JSON.stringify({ action, email }) },
       true
     ),
+
+  getCloudinaryStatus: () =>
+    requestJson<import('../types/savvvn').CloudinaryStatusResponse>(
+      '/api/admin/cloudinary/status',
+      {},
+      true
+    ),
+
+  configureCloudinary: (payload: { cloudName: string; apiKey: string; apiSecret: string }) =>
+    requestJson<{
+      ok: boolean;
+      message: string;
+      persistedToPlatformSecrets: boolean;
+      status: import('../types/savvvn').CloudinaryStatusResponse;
+    }>(
+      '/api/admin/cloudinary/configure',
+      { method: 'POST', body: JSON.stringify(payload) },
+      true
+    ),
+
+  testCloudinaryConnection: () =>
+    requestJson<{
+      ok: boolean;
+      message?: string;
+      error?: string;
+      status: import('../types/savvvn').CloudinaryStatusResponse;
+    }>(
+      '/api/admin/cloudinary/test',
+      { method: 'POST', body: JSON.stringify({}) },
+      true
+    ),
+
+  clearCloudinarySession: () =>
+    requestJson<{
+      ok: boolean;
+      status: import('../types/savvvn').CloudinaryStatusResponse;
+    }>('/api/admin/cloudinary/session', { method: 'DELETE' }, true),
 };
+

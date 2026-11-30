@@ -24,6 +24,7 @@ import type {
   WalletSummary,
   Withdrawal,
 } from './src/types/savvvn';
+import { getDefaultAvatarConfig, normalizeAvatarConfig } from './src/lib/avatarPresets';
 
 export const app = express();
 const OWNER_ADMIN_EMAIL = 'sawn6849@gmail.com';
@@ -34,6 +35,44 @@ function isAuthorizedAdminEmail(email?: string | null): boolean {
   return (email || '').trim().toLowerCase() === OWNER_ADMIN_EMAIL;
 }
 
+function getAllowedOrigin(req: Request): string | null {
+  const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+  if (!origin) return null;
+  try {
+    const parsedOrigin = new URL(origin);
+    if (parsedOrigin.protocol !== 'https:' && parsedOrigin.protocol !== 'http:') {
+      return null;
+    }
+    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+      .split(',')[0]
+      .trim()
+      .toLowerCase();
+    const originHost = parsedOrigin.host.toLowerCase();
+    if (reqHost && originHost === reqHost) {
+      return origin;
+    }
+    if (
+      parsedOrigin.hostname === 'localhost' ||
+      parsedOrigin.hostname === '127.0.0.1'
+    ) {
+      return origin;
+    }
+    const appUrl = (process.env.APP_URL || '').trim();
+    if (appUrl) {
+      try {
+        if (new URL(appUrl).origin === parsedOrigin.origin) {
+          return origin;
+        }
+      } catch {
+        // Ignore malformed APP_URL
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 app.use((req, res, next) => {
   // Normalize Netlify Function prefix (/.netlify/functions/api/...) to /api/...
   if (req.url.startsWith('/.netlify/functions/api')) {
@@ -42,9 +81,15 @@ app.use((req, res, next) => {
       ? suffix
       : `/api${suffix.startsWith('/') ? suffix : `/${suffix}`}`;
   }
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  const allowedOrigin = getAllowedOrigin(req);
+  if (allowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    res.setHeader('Vary', 'Origin');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   if (req.method === 'OPTIONS') {
     return res.status(204).end();
   }
@@ -598,17 +643,80 @@ async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseT
   if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) {
     throw new Error('Token issuer mismatch');
   }
-  if (!payload.sub || typeof payload.sub !== 'string') {
-    throw new Error('Missing subject UID');
+  if (!payload.sub || typeof payload.sub !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(payload.sub)) {
+    throw new Error('Missing or invalid subject UID');
+  }
+  if (
+    payload.auth_time !== undefined &&
+    (typeof payload.auth_time !== 'number' || payload.auth_time > nowSec + 300)
+  ) {
+    throw new Error('Invalid authentication timestamp');
+  }
+  const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : '';
+  if (!email || !email.includes('@')) {
+    throw new Error('Verified email address required');
   }
 
   return {
     uid: payload.sub,
-    email: String(payload.email || '').toLowerCase(),
-    name: String(payload.name || payload.email || 'SavvvnLab Member'),
+    email,
+    name: String(payload.name || email || 'SavvvnLab Member'),
     picture: typeof payload.picture === 'string' ? payload.picture : undefined,
     emailVerified: Boolean(payload.email_verified),
   };
+}
+
+function isValidSafeId(raw: unknown): raw is string {
+  return typeof raw === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(raw);
+}
+
+function opaqueMemberKey(uid: string): string {
+  return `mbr-${crypto.createHash('sha256').update(`savvvn-member:${uid}`).digest('hex').slice(0, 14)}`;
+}
+
+function sanitizeWebUrl(raw: unknown, allowRelativeAsset = false): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > 2000) {
+    throw new Error('URL exceeds maximum allowed length');
+  }
+  if (
+    allowRelativeAsset &&
+    (trimmed.startsWith('/src/assets/') || trimmed.startsWith('/assets/'))
+  ) {
+    return trimmed;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('Please enter a valid https:// or http:// URL');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Only https:// and http:// URLs are permitted');
+  }
+  return parsed.toString();
+}
+
+function getUnlockedCoursesForUser(db: SavvvnDatabase, user: UserProfile): Course[] {
+  const ownedPackageIds = new Set(user.unlockedPackageIds || []);
+  if (ownedPackageIds.size === 0) return [];
+  const unlockedCourseIds = new Set<string>();
+  for (const mapping of db.packageCourses) {
+    if (ownedPackageIds.has(mapping.packageId)) {
+      unlockedCourseIds.add(mapping.courseId);
+    }
+  }
+  return db.courses.filter((c) => c.active && unlockedCourseIds.has(c.id));
+}
+
+function userOwnsCourse(db: SavvvnDatabase, user: UserProfile, courseId: string): boolean {
+  const ownedPackageIds = new Set(user.unlockedPackageIds || []);
+  if (ownedPackageIds.size === 0) return false;
+  return db.packageCourses.some(
+    (pc) => pc.courseId === courseId && ownedPackageIds.has(pc.packageId)
+  );
 }
 
 interface AuthedRequest extends Request {
@@ -624,6 +732,9 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
     }
     const token = authHeader.slice(7).trim();
     const verified = await verifyFirebaseIdToken(token);
+    if (!verified.emailVerified) {
+      return res.status(403).json({ error: 'Verified Google email is required to continue.' });
+    }
     req.authToken = verified;
     return next();
   } catch (err: any) {
@@ -717,7 +828,11 @@ function computeWalletForUser(db: SavvvnDatabase, userId: string): WalletSummary
   };
 }
 
-function buildLeaderboard(db: SavvvnDatabase, days?: number): LeaderboardEntry[] {
+function buildLeaderboard(
+  db: SavvvnDatabase,
+  days?: number,
+  options?: { maskUid?: boolean }
+): LeaderboardEntry[] {
   const cutoff = days ? Date.now() - days * 24 * 60 * 60 * 1000 : 0;
   const map = new Map<string, { totalCommission: number; verifiedSales: number }>();
 
@@ -736,9 +851,9 @@ function buildLeaderboard(db: SavvvnDatabase, days?: number): LeaderboardEntry[]
     const user = db.users.find((u) => u.uid === uid);
     if (!user) continue;
     list.push({
-      uid,
+      uid: options?.maskUid ? opaqueMemberKey(uid) : uid,
       displayName: user.displayName,
-      photoURL: user.photoURL,
+      avatarConfig: user.avatarConfig || getDefaultAvatarConfig(uid),
       referralCode: user.referralCode,
       totalCommission: Number(stats.totalCommission.toFixed(2)),
       verifiedSales: stats.verifiedSales,
@@ -826,9 +941,20 @@ app.get('/api/health', (_req, res) => {
 
 app.get('/api/public/catalog', (_req, res) => {
   const db = readDb();
+  // Strip private lesson videoUrl links from public catalog so videos are only accessible to verified owners
+  const publicCourses: Course[] = db.courses
+    .filter((c) => c.active)
+    .map((c) => ({
+      ...c,
+      lessons: (c.lessons || []).map(({ videoUrl: _redactedVideoUrl, ...lessonRest }) => ({
+        ...lessonRest,
+        videoUrl: '',
+      })),
+    }));
+
   const response: PublicCatalogResponse = {
     packages: db.packages.filter((p) => p.active).sort((a, b) => a.sortOrder - b.sortOrder),
-    courses: db.courses.filter((c) => c.active),
+    courses: publicCourses,
     packageCourses: db.packageCourses,
     offers: db.offers.filter((o) => o.active),
     settings: {
@@ -915,9 +1041,7 @@ app.post('/api/auth/session', requireAuth, async (req: AuthedRequest, res) => {
       const expectedRole: UserProfile['role'] = isAdminEmailFast ? 'admin' : 'member';
       const needsEmailUpdate = Boolean(email && existingFast.email !== email);
       const needsRoleUpdate = existingFast.role !== expectedRole;
-      const needsPhotoBackfill = Boolean(
-        token.picture && existingFast.photoURL === undefined && !existingFast.photoRemoved
-      );
+      const needsAvatarBackfill = !existingFast.avatarConfig;
       const canBindSponsor =
         !existingFast.referredByUid &&
         Boolean(cleanRef) &&
@@ -925,7 +1049,7 @@ app.post('/api/auth/session', requireAuth, async (req: AuthedRequest, res) => {
           (u) => u.referralCode === cleanRef && u.uid !== existingFast.uid && u.status === 'active'
         );
 
-      if (!needsEmailUpdate && !needsRoleUpdate && !needsPhotoBackfill && !canBindSponsor) {
+      if (!needsEmailUpdate && !needsRoleUpdate && !needsAvatarBackfill && !canBindSponsor) {
         return res.json({ user: existingFast });
       }
     }
@@ -948,8 +1072,7 @@ app.post('/api/auth/session', requireAuth, async (req: AuthedRequest, res) => {
           uid: token.uid,
           email,
           displayName: token.name || email.split('@')[0] || 'Member',
-          photoURL: token.picture || '',
-          photoRemoved: false,
+          avatarConfig: getDefaultAvatarConfig(token.uid),
           phone: '',
           role: isAdminEmail ? 'admin' : 'member',
           status: 'active',
@@ -989,8 +1112,8 @@ app.post('/api/auth/session', requireAuth, async (req: AuthedRequest, res) => {
       } else {
         existing.email = email || existing.email;
         existing.role = isAdminEmail ? 'admin' : 'member';
-        if (token.picture && existing.photoURL === undefined && !existing.photoRemoved) {
-          existing.photoURL = token.picture;
+        if (!existing.avatarConfig) {
+          existing.avatarConfig = getDefaultAvatarConfig(existing.uid);
         }
         // Bind sponsor ONLY if user currently has no sponsor and no orders yet
         if (!existing.referredByUid && cleanRef) {
@@ -1033,18 +1156,29 @@ app.get('/api/me/overview', requireMember, (req: AuthedRequest, res) => {
   const db = readDb();
   const user = req.currentUser!;
   const wallet = computeWalletForUser(db, user.uid);
+  const unlockedCourses = getUnlockedCoursesForUser(db, user);
 
-  const orders = db.orders.filter((o) => o.userId === user.uid);
+  // Strictly isolate owner-scoped records and redact cross-user UIDs/emails
+  const orders = db.orders
+    .filter((o) => o.userId === user.uid)
+    .map((o) => ({
+      ...o,
+      sponsorUid: null,
+    }));
   const payments = db.payments.filter((p) => p.userId === user.uid);
-  const commissions = db.commissionLedger.filter((c) => c.beneficiaryUid === user.uid);
+  const commissions = db.commissionLedger
+    .filter((c) => c.beneficiaryUid === user.uid)
+    .map((c) => ({
+      ...c,
+      buyerUid: '',
+    }));
   const walletLedger = db.walletLedger.filter((w) => w.userId === user.uid);
   const withdrawals = db.withdrawals.filter((w) => w.userId === user.uid);
 
   const directUsers = db.users.filter((u) => u.referredByUid === user.uid);
   const directMembers = directUsers.map((m) => ({
-    uid: m.uid,
+    uid: opaqueMemberKey(m.uid),
     displayName: m.displayName,
-    email: m.email,
     referralCode: m.referralCode,
     unlockedCount: m.unlockedPackageIds.length,
     active: m.status === 'active' && m.unlockedPackageIds.length > 0,
@@ -1057,16 +1191,25 @@ app.get('/api/me/overview', requireMember, (req: AuthedRequest, res) => {
       .map((c) => ({ amount: c.commissionAmount, dateStr: c.approvedAt || c.createdAt }))
   );
 
-  const notifications = db.notifications.filter(
-    (n) => n.userId === user.uid || n.userId === 'all'
-  );
+  const notifications = db.notifications
+    .filter((n) => n.userId === user.uid || n.userId === 'all')
+    .map((n) => ({
+      ...n,
+      readBy: n.readBy.includes(user.uid) ? [user.uid] : [],
+    }));
   const tickets = db.supportTickets.filter(
-    (t) => t.userId === user.uid || t.email === user.email
+    (t) =>
+      t.userId === user.uid ||
+      (t.userId === null && t.email.toLowerCase() === user.email.toLowerCase())
   );
 
   const overview: MemberOverviewResponse = {
-    user,
+    user: {
+      ...user,
+      referredByUid: null,
+    },
     wallet,
+    unlockedCourses,
     orders,
     payments,
     commissions,
@@ -1078,9 +1221,9 @@ app.get('/api/me/overview', requireMember, (req: AuthedRequest, res) => {
       directMembers,
     },
     leaderboard: {
-      days7: buildLeaderboard(db, 7),
-      days30: buildLeaderboard(db, 30),
-      allTime: buildLeaderboard(db),
+      days7: buildLeaderboard(db, 7, { maskUid: true }),
+      days30: buildLeaderboard(db, 30, { maskUid: true }),
+      allTime: buildLeaderboard(db, undefined, { maskUid: true }),
     },
     salesSeries,
     notifications,
@@ -1091,10 +1234,53 @@ app.get('/api/me/overview', requireMember, (req: AuthedRequest, res) => {
   res.json(overview);
 });
 
+app.get('/api/me/courses', requireMember, (req: AuthedRequest, res) => {
+  const db = readDb();
+  const user = req.currentUser!;
+  const courses = getUnlockedCoursesForUser(db, user);
+  return res.json({ courses });
+});
+
+app.get('/api/me/courses/:courseId/lessons/:lessonId/video', requireMember, (req: AuthedRequest, res) => {
+  const { courseId, lessonId } = req.params;
+  if (!isValidSafeId(courseId) || !isValidSafeId(lessonId)) {
+    return res.status(400).json({ error: 'Invalid course or lesson identifier.' });
+  }
+  const db = readDb();
+  const user = req.currentUser!;
+  if (!userOwnsCourse(db, user, courseId)) {
+    return res.status(403).json({
+      error: 'Access denied. Purchase and verify an eligible package to unlock this course video.',
+    });
+  }
+  const course = db.courses.find((c) => c.id === courseId && c.active);
+  if (!course) {
+    return res.status(404).json({ error: 'Course not found.' });
+  }
+  const lesson = (course.lessons || []).find((l) => l.id === lessonId);
+  if (!lesson) {
+    return res.status(404).json({ error: 'Lesson not found.' });
+  }
+  const safeVideoUrl = lesson.videoUrl ? sanitizeWebUrl(lesson.videoUrl, false) : '';
+  return res.json({
+    courseId: course.id,
+    lessonId: lesson.id,
+    lessonTitle: lesson.title,
+    videoUrl: safeVideoUrl,
+  });
+});
+
 app.patch('/api/me/profile', requireMember, async (req: AuthedRequest, res) => {
   try {
     const uid = req.currentUser!.uid;
-    const { displayName, phone, upiId, photoURL, photoRemoved } = req.body || {};
+    const { displayName, phone, upiId, avatarConfig } = req.body || {};
+
+    if (
+      avatarConfig !== undefined &&
+      (typeof avatarConfig !== 'object' || avatarConfig === null || Array.isArray(avatarConfig))
+    ) {
+      return res.status(400).json({ error: 'Invalid 3D avatar configuration payload.' });
+    }
 
     const updated = await withDbLock((db) => {
       const user = db.users.find((u) => u.uid === uid);
@@ -1113,22 +1299,10 @@ app.patch('/api/me/profile', requireMember, async (req: AuthedRequest, res) => {
         }
         user.upiId = cleanUpi;
       }
-      if (typeof photoURL === 'string') {
-        const cleanPhoto = photoURL.trim().slice(0, 2000);
-        if (cleanPhoto === '') {
-          user.photoURL = '';
-          user.photoRemoved = true;
-        } else if (cleanPhoto.startsWith('https://')) {
-          user.photoURL = cleanPhoto;
-          user.photoRemoved = Boolean(photoRemoved);
-        } else {
-          throw new Error('Profile picture URL must be a valid https:// Cloudinary or web URL.');
-        }
-      } else if (typeof photoRemoved === 'boolean') {
-        user.photoRemoved = photoRemoved;
-        if (photoRemoved) {
-          user.photoURL = '';
-        }
+      if (avatarConfig !== undefined) {
+        user.avatarConfig = normalizeAvatarConfig(avatarConfig, uid);
+      } else if (!user.avatarConfig) {
+        user.avatarConfig = getDefaultAvatarConfig(uid);
       }
       user.updatedAt = nowIso();
       return user;
@@ -1140,17 +1314,439 @@ app.patch('/api/me/profile', requireMember, async (req: AuthedRequest, res) => {
   }
 });
 
-function getCloudinaryConfig(): { cloudName: string; apiKey: string; apiSecret: string } {
+app.delete('/api/me/account', requireMember, async (req: AuthedRequest, res) => {
+  try {
+    const current = req.currentUser!;
+    if (isAuthorizedAdminEmail(current.email)) {
+      return res.status(403).json({
+        error: 'The primary owner administrator account cannot be deleted.',
+      });
+    }
+    if (req.body?.confirmDelete !== true) {
+      return res.status(400).json({ error: 'Explicit account deletion confirmation is required.' });
+    }
+
+    await withDbLock((db) => {
+      const targetIdx = db.users.findIndex((u) => u.uid === current.uid);
+      if (targetIdx === -1) {
+        throw new Error('Account not found.');
+      }
+      const deletedUser = db.users[targetIdx];
+      const redactedLabel = 'Deleted Member';
+
+      // Remove personal profile while preserving non-repudiation of historical financial records
+      db.users.splice(targetIdx, 1);
+
+      for (const ord of db.orders) {
+        if (ord.userId === current.uid) {
+          ord.userName = redactedLabel;
+          ord.userEmail = 'deleted@redacted.local';
+        }
+      }
+      for (const pay of db.payments) {
+        if (pay.userId === current.uid) {
+          pay.userName = redactedLabel;
+          pay.userEmail = 'deleted@redacted.local';
+        }
+      }
+      for (const w of db.withdrawals) {
+        if (w.userId === current.uid) {
+          w.userName = redactedLabel;
+          w.userEmail = 'deleted@redacted.local';
+        }
+      }
+      db.notifications = db.notifications.filter((n) => n.userId !== current.uid);
+      db.supportTickets = db.supportTickets.filter((t) => t.userId !== current.uid);
+
+      addAuditLog(
+        db,
+        current.uid,
+        deletedUser.email,
+        'USER_ACCOUNT_DELETED',
+        `users/${current.uid}`,
+        'User requested permanent self-account deletion'
+      );
+    });
+
+    return res.json({ success: true });
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to delete account' });
+  }
+});
+
+interface CloudinaryCredentials {
+  cloudName: string;
+  apiKey: string;
+  apiSecret: string;
+}
+
+// Volatile in-memory session override (NEVER persisted to disk/Firestore or exposed to clients)
+let runtimeCloudinaryConfig: CloudinaryCredentials | null = null;
+let cloudinaryLastTestedAt: string | null = null;
+let cloudinaryLastTestOk: boolean | null = null;
+let cloudinaryLastTestError: string | null = null;
+
+function readEnvCloudinaryConfig(): {
+  cloudName: string;
+  apiKey: string;
+  apiSecret: string;
+  allSet: boolean;
+} {
   const cloudName = (process.env.CLOUDINARY_CLOUD_NAME || '').trim();
   const apiKey = (process.env.CLOUDINARY_API_KEY || '').trim();
   const apiSecret = (process.env.CLOUDINARY_API_SECRET || '').trim();
-  if (!cloudName || !apiKey || !apiSecret) {
+  return {
+    cloudName,
+    apiKey,
+    apiSecret,
+    allSet: Boolean(cloudName && apiKey && apiSecret),
+  };
+}
+
+function validateCloudinaryCloudName(cloudName: string): void {
+  if (!cloudName || !/^[a-zA-Z0-9_-]{2,64}$/.test(cloudName)) {
     throw new Error(
-      'Cloudinary credentials are not configured on the server. Add CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in Secrets.'
+      'Invalid Cloudinary Cloud Name format. Enter your real Cloudinary Cloud Name in Admin Panel -> Cloudinary Setup or Settings -> Secrets.'
     );
   }
-  return { cloudName, apiKey, apiSecret };
+  if (cloudName.trim().toLowerCase() === 'savvvnlab') {
+    throw new Error(
+      'Invalid Cloudinary Cloud Name "SavvvnLab": "SavvvnLab" is the website brand name, not a Cloudinary Cloud Name. Update CLOUDINARY_CLOUD_NAME in Settings -> Secrets or Admin Panel -> Cloudinary Setup.'
+    );
+  }
 }
+
+function getCloudinaryConfig(): CloudinaryCredentials & { source: 'env' | 'session' } {
+  if (
+    runtimeCloudinaryConfig &&
+    runtimeCloudinaryConfig.cloudName &&
+    runtimeCloudinaryConfig.apiKey &&
+    runtimeCloudinaryConfig.apiSecret
+  ) {
+    validateCloudinaryCloudName(runtimeCloudinaryConfig.cloudName);
+    const envCfg = readEnvCloudinaryConfig();
+    const matchesEnv =
+      envCfg.allSet &&
+      envCfg.cloudName === runtimeCloudinaryConfig.cloudName &&
+      envCfg.apiKey === runtimeCloudinaryConfig.apiKey &&
+      envCfg.apiSecret === runtimeCloudinaryConfig.apiSecret;
+    return {
+      ...runtimeCloudinaryConfig,
+      source: matchesEnv ? 'env' : 'session',
+    };
+  }
+
+  const envCfg = readEnvCloudinaryConfig();
+  if (envCfg.allSet) {
+    validateCloudinaryCloudName(envCfg.cloudName);
+    return {
+      cloudName: envCfg.cloudName,
+      apiKey: envCfg.apiKey,
+      apiSecret: envCfg.apiSecret,
+      source: 'env',
+    };
+  }
+
+  throw new Error(
+    'Cloudinary credentials are not configured on the server. Open Admin Panel -> Cloudinary Setup or add CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET in Secrets.'
+  );
+}
+
+function maskApiKey(apiKey: string): string {
+  const trimmed = apiKey.trim();
+  if (!trimmed) return '';
+  if (trimmed.length <= 4) return '••••';
+  return `${'•'.repeat(Math.min(10, trimmed.length - 4))}${trimmed.slice(-4)}`;
+}
+
+function buildCloudinaryStatus() {
+  const envCfg = readEnvCloudinaryConfig();
+  let configured = false;
+  let source: 'env' | 'session' | 'none' = 'none';
+  let cloudName = envCfg.cloudName;
+  let apiKeyMasked = envCfg.apiKey ? maskApiKey(envCfg.apiKey) : '';
+  let hasApiSecret = Boolean(envCfg.apiSecret);
+  let lastTestOk = cloudinaryLastTestOk;
+  let lastTestError = cloudinaryLastTestError;
+
+  try {
+    const active = getCloudinaryConfig();
+    configured = true;
+    source = active.source;
+    cloudName = active.cloudName;
+    apiKeyMasked = maskApiKey(active.apiKey);
+    hasApiSecret = true;
+  } catch (err: any) {
+    configured = false;
+    source = 'none';
+    if (envCfg.allSet && err?.message) {
+      lastTestOk = false;
+      lastTestError = err.message;
+    }
+  }
+
+  return {
+    configured,
+    source,
+    cloudName,
+    apiKeyMasked,
+    hasApiSecret,
+    envVarsConfigured: {
+      cloudName: Boolean(envCfg.cloudName),
+      apiKey: Boolean(envCfg.apiKey),
+      apiSecret: Boolean(envCfg.apiSecret),
+    },
+    canPersistEnvSecrets: false,
+    lastTestedAt: cloudinaryLastTestedAt,
+    lastTestOk,
+    lastTestError,
+  };
+}
+
+async function testCloudinaryApiConnection(
+  cloudName: string,
+  apiKey: string,
+  apiSecret: string
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    validateCloudinaryCloudName(cloudName);
+  } catch (err: any) {
+    return {
+      ok: false,
+      error: err?.message || 'Invalid Cloudinary Cloud Name.',
+    };
+  }
+
+  try {
+    const authToken = Buffer.from(`${apiKey}:${apiSecret}`, 'utf8').toString('base64');
+    const url = `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/resources/image?max_results=1`;
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Basic ${authToken}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(10000),
+    });
+
+    const data = await response.json().catch(() => ({} as any));
+    if (response.ok) {
+      return { ok: true };
+    }
+
+    const remoteMessage =
+      typeof data?.error?.message === 'string' ? data.error.message.trim() : '';
+
+    if (response.status === 401 || response.status === 403) {
+      return {
+        ok: false,
+        error: remoteMessage || 'Authentication failed: check your Cloudinary API Key and API Secret.',
+      };
+    }
+    if (response.status === 404) {
+      return {
+        ok: false,
+        error: `Cloud Name "${cloudName}" was not found on Cloudinary. Check exact spelling and capitalization.`,
+      };
+    }
+    return {
+      ok: false,
+      error: remoteMessage || `Cloudinary returned HTTP ${response.status}.`,
+    };
+  } catch (err: any) {
+    return {
+      ok: false,
+      error:
+        err?.name === 'TimeoutError'
+          ? 'Connection to Cloudinary timed out. Please try again.'
+          : err?.message || 'Unable to reach Cloudinary API.',
+    };
+  }
+}
+
+app.get('/api/admin/cloudinary/status', requireAdmin, async (_req: AuthedRequest, res) => {
+  try {
+    const active = getCloudinaryConfig();
+    if (!cloudinaryLastTestedAt) {
+      const check = await testCloudinaryApiConnection(active.cloudName, active.apiKey, active.apiSecret);
+      cloudinaryLastTestedAt = nowIso();
+      cloudinaryLastTestOk = check.ok;
+      cloudinaryLastTestError = check.ok ? null : check.error || 'Connection test failed.';
+    }
+  } catch {
+    // Missing or invalid config handled cleanly in buildCloudinaryStatus()
+  }
+  return res.json(buildCloudinaryStatus());
+});
+
+app.post('/api/admin/cloudinary/configure', requireAdmin, async (req: AuthedRequest, res) => {
+  try {
+    const cloudName = typeof req.body?.cloudName === 'string' ? req.body.cloudName.trim() : '';
+    const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+    const rawSecret = typeof req.body?.apiSecret === 'string' ? req.body.apiSecret.trim() : '';
+
+    try {
+      validateCloudinaryCloudName(cloudName);
+    } catch (err: any) {
+      return res.status(400).json({
+        ok: false,
+        error: err?.message || 'Enter a valid Cloudinary Cloud Name.',
+        status: buildCloudinaryStatus(),
+      });
+    }
+    if (!apiKey || !/^[a-zA-Z0-9_-]{6,64}$/.test(apiKey)) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Enter a valid Cloudinary API Key.',
+        status: buildCloudinaryStatus(),
+      });
+    }
+
+    let apiSecretToTest = rawSecret;
+    if (!apiSecretToTest) {
+      try {
+        const existing = getCloudinaryConfig();
+        if (existing.cloudName === cloudName && existing.apiKey === apiKey) {
+          apiSecretToTest = existing.apiSecret;
+        }
+      } catch {
+        // No existing secret available
+      }
+    }
+
+    if (!apiSecretToTest || apiSecretToTest.length < 8) {
+      return res.status(400).json({
+        ok: false,
+        error: 'Enter your Cloudinary API Secret to verify and enable the connection.',
+        status: buildCloudinaryStatus(),
+      });
+    }
+
+    const result = await testCloudinaryApiConnection(cloudName, apiKey, apiSecretToTest);
+    cloudinaryLastTestedAt = nowIso();
+    cloudinaryLastTestOk = result.ok;
+    cloudinaryLastTestError = result.ok ? null : result.error || 'Connection test failed.';
+
+    if (!result.ok) {
+      await withDbLock((db) => {
+        addAuditLog(
+          db,
+          req.currentUser!.uid,
+          req.currentUser!.email,
+          'CLOUDINARY_TEST_FAILED',
+          '/api/admin/cloudinary/configure',
+          `Cloud "${cloudName}" verification failed`
+        );
+      });
+      return res.status(400).json({
+        ok: false,
+        error: cloudinaryLastTestError,
+        status: buildCloudinaryStatus(),
+      });
+    }
+
+    runtimeCloudinaryConfig = {
+      cloudName,
+      apiKey,
+      apiSecret: apiSecretToTest,
+    };
+
+    const status = buildCloudinaryStatus();
+    await withDbLock((db) => {
+      addAuditLog(
+        db,
+        req.currentUser!.uid,
+        req.currentUser!.email,
+        'CLOUDINARY_CONFIGURED',
+        '/api/admin/cloudinary/configure',
+        `Verified Cloudinary cloud "${cloudName}" (${status.source})`
+      );
+    });
+
+    const persistedToPlatformSecrets = status.source === 'env';
+    return res.json({
+      ok: true,
+      persistedToPlatformSecrets,
+      message: persistedToPlatformSecrets
+        ? `Connected to Cloudinary "${cloudName}" via environment Secrets.`
+        : `Connected to Cloudinary "${cloudName}" for the active server session. Add the 3 secrets in Platform Settings -> Secrets to persist across restarts.`,
+      status,
+    });
+  } catch (err: any) {
+    return res.status(500).json({
+      ok: false,
+      error: err?.message || 'Cloudinary configuration failed.',
+      status: buildCloudinaryStatus(),
+    });
+  }
+});
+
+app.post('/api/admin/cloudinary/test', requireAdmin, async (req: AuthedRequest, res) => {
+  try {
+    const active = getCloudinaryConfig();
+    const result = await testCloudinaryApiConnection(active.cloudName, active.apiKey, active.apiSecret);
+    cloudinaryLastTestedAt = nowIso();
+    cloudinaryLastTestOk = result.ok;
+    cloudinaryLastTestError = result.ok ? null : result.error || 'Connection test failed.';
+
+    await withDbLock((db) => {
+      addAuditLog(
+        db,
+        req.currentUser!.uid,
+        req.currentUser!.email,
+        result.ok ? 'CLOUDINARY_TEST_PASSED' : 'CLOUDINARY_TEST_FAILED',
+        '/api/admin/cloudinary/test',
+        `Cloud "${active.cloudName}" (${active.source})`
+      );
+    });
+
+    if (!result.ok) {
+      return res.status(400).json({
+        ok: false,
+        error: cloudinaryLastTestError,
+        status: buildCloudinaryStatus(),
+      });
+    }
+
+    return res.json({
+      ok: true,
+      message: `Connected cleanly to Cloudinary cloud "${active.cloudName}".`,
+      status: buildCloudinaryStatus(),
+    });
+  } catch (err: any) {
+    cloudinaryLastTestedAt = nowIso();
+    cloudinaryLastTestOk = false;
+    cloudinaryLastTestError = err?.message || 'Cloudinary is not configured yet.';
+    return res.status(400).json({
+      ok: false,
+      error: cloudinaryLastTestError,
+      status: buildCloudinaryStatus(),
+    });
+  }
+});
+
+app.delete('/api/admin/cloudinary/session', requireAdmin, async (req: AuthedRequest, res) => {
+  runtimeCloudinaryConfig = null;
+  cloudinaryLastTestedAt = null;
+  cloudinaryLastTestOk = null;
+  cloudinaryLastTestError = null;
+
+  await withDbLock((db) => {
+    addAuditLog(
+      db,
+      req.currentUser!.uid,
+      req.currentUser!.email,
+      'CLOUDINARY_SESSION_CLEARED',
+      '/api/admin/cloudinary/session',
+      'Cleared in-memory Cloudinary session credentials'
+    );
+  });
+
+  return res.json({
+    ok: true,
+    status: buildCloudinaryStatus(),
+  });
+});
 
 function signCloudinaryParams(
   params: Record<string, string | number>,
@@ -1186,38 +1782,6 @@ function extractCloudinaryPublicId(imageUrl: string, cloudName: string): string 
   }
 }
 
-app.post('/api/uploads/profile-signature', requireMember, (req: AuthedRequest, res) => {
-  try {
-    const { cloudName, apiKey, apiSecret } = getCloudinaryConfig();
-    const safeUid = req.currentUser!.uid.replace(/[^a-zA-Z0-9_-]/g, '') || 'user';
-    const folder = `savvvnlab/profile-pictures/${safeUid}`;
-    const publicId = `avatar-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
-    const timestamp = Math.floor(Date.now() / 1000);
-
-    const signature = signCloudinaryParams(
-      {
-        folder,
-        public_id: publicId,
-        timestamp,
-      },
-      apiSecret
-    );
-
-    return res.json({
-      cloudName,
-      apiKey,
-      timestamp,
-      signature,
-      folder,
-      publicId,
-    });
-  } catch (err: any) {
-    return res.status(503).json({
-      error: err?.message || 'Unable to initialize profile picture upload.',
-    });
-  }
-});
-
 app.post('/api/admin/uploads/cover-signature', requireAdmin, (req: AuthedRequest, res) => {
   try {
     const { cloudName, apiKey, apiSecret } = getCloudinaryConfig();
@@ -1251,7 +1815,7 @@ app.post('/api/admin/uploads/cover-signature', requireAdmin, (req: AuthedRequest
   }
 });
 
-app.post('/api/uploads/cloudinary/destroy', requireMember, async (req: AuthedRequest, res) => {
+app.post('/api/uploads/cloudinary/destroy', requireAdmin, async (req: AuthedRequest, res) => {
   try {
     const imageUrl = typeof req.body?.imageUrl === 'string' ? req.body.imageUrl.trim() : '';
     if (!imageUrl) {
@@ -1264,15 +1828,8 @@ app.post('/api/uploads/cloudinary/destroy', requireMember, async (req: AuthedReq
       return res.status(400).json({ error: 'Invalid Cloudinary image URL' });
     }
 
-    const safeUid = req.currentUser!.uid.replace(/[^a-zA-Z0-9_-]/g, '') || 'user';
-    const isOwnProfilePic = publicId.startsWith(`savvvnlab/profile-pictures/${safeUid}/`);
-    const isAdminCover =
-      Boolean(req.authToken?.emailVerified) &&
-      isAuthorizedAdminEmail(req.authToken?.email) &&
-      req.currentUser?.role === 'admin' &&
-      publicId.startsWith('savvvnlab/package-covers/');
-
-    if (!isOwnProfilePic && !isAdminCover) {
+    const isAdminCover = publicId.startsWith('savvvnlab/package-covers/');
+    if (!isAdminCover) {
       return res.status(403).json({ error: 'Not authorized to remove this image.' });
     }
 
@@ -1311,7 +1868,7 @@ app.post('/api/orders', requireMember, async (req: AuthedRequest, res) => {
   try {
     const uid = req.currentUser!.uid;
     const { packageId, referralCode } = req.body || {};
-    if (typeof packageId !== 'string' || !packageId) {
+    if (!isValidSafeId(packageId)) {
       return res.status(400).json({ error: 'Valid packageId is required' });
     }
 
@@ -1381,8 +1938,8 @@ app.post('/api/payments/submit', requireMember, async (req: AuthedRequest, res) 
     const uid = req.currentUser!.uid;
     const { orderId, utr, screenshotUrl } = req.body || {};
 
-    if (typeof orderId !== 'string' || !orderId) {
-      return res.status(400).json({ error: 'Order ID is required' });
+    if (!isValidSafeId(orderId)) {
+      return res.status(400).json({ error: 'Valid Order ID is required' });
     }
     const cleanUtr = typeof utr === 'string' ? utr.trim().toUpperCase() : '';
     if (!/^[A-Z0-9]{8,40}$/.test(cleanUtr)) {
@@ -1392,11 +1949,11 @@ app.post('/api/payments/submit', requireMember, async (req: AuthedRequest, res) 
     }
     if (
       typeof screenshotUrl !== 'string' ||
-      !screenshotUrl.startsWith('data:image/') ||
+      !/^data:image\/(png|jpeg|jpg|webp);base64,/i.test(screenshotUrl) ||
       screenshotUrl.length > 2_500_000
     ) {
       return res.status(400).json({
-        error: 'Please upload a valid payment screenshot image (max 2MB).',
+        error: 'Please upload a valid PNG, JPG, or WebP payment screenshot image (max 2MB).',
       });
     }
 
@@ -1411,10 +1968,20 @@ app.post('/api/payments/submit', requireMember, async (req: AuthedRequest, res) 
       if (order.status === 'pending_verification') {
         throw new Error('Payment proof for this order is already awaiting admin verification');
       }
+      if (order.status !== 'awaiting_payment') {
+        throw new Error(`Cannot submit payment for an order with status "${order.status}".`);
+      }
+
+      const existingOrderPayment = db.payments.find(
+        (p) => p.orderId === order.id && p.status !== 'rejected'
+      );
+      if (existingOrderPayment) {
+        throw new Error('A payment submission for this order is already pending or verified.');
+      }
 
       // Duplicate UTR prevention across non-rejected payments
       const duplicateUtr = db.payments.find(
-        (p) => p.utr.toUpperCase() === cleanUtr && p.status !== 'rejected'
+        (p) => p.utr.trim().toUpperCase() === cleanUtr && p.status !== 'rejected'
       );
       if (duplicateUtr) {
         throw new Error('This UTR / reference number has already been submitted.');
@@ -1705,6 +2272,9 @@ app.post('/api/admin/payments/:id/verify', requireAdmin, async (req: AuthedReque
     const { id } = req.params;
     const { action, adminNote } = req.body || {};
 
+    if (!isValidSafeId(id)) {
+      return res.status(400).json({ error: 'Invalid payment ID' });
+    }
     if (action !== 'approve' && action !== 'reject') {
       return res.status(400).json({ error: 'Action must be approve or reject' });
     }
@@ -1716,8 +2286,11 @@ app.post('/api/admin/payments/:id/verify', requireAdmin, async (req: AuthedReque
         throw new Error(`Payment is already ${payment.status}`);
       }
 
-      const order = db.orders.find((o) => o.id === payment.orderId);
+      const order = db.orders.find((o) => o.id === payment.orderId && o.userId === payment.userId);
       if (!order) throw new Error('Linked order not found');
+      if (order.packageId !== payment.packageId || order.amount !== payment.amount) {
+        throw new Error('Payment amount or package mismatch detected');
+      }
       const buyer = db.users.find((u) => u.uid === payment.userId);
       if (!buyer) throw new Error('Buyer profile not found');
 
@@ -1844,6 +2417,9 @@ app.post('/api/admin/orders/:id/refund', requireAdmin, async (req: AuthedRequest
     const admin = req.currentUser!;
     const { id } = req.params;
     const { reason } = req.body || {};
+    if (!isValidSafeId(id)) {
+      return res.status(400).json({ error: 'Invalid order ID' });
+    }
 
     const result = await withDbLock((db) => {
       const order = db.orders.find((o) => o.id === id);
@@ -1907,6 +2483,9 @@ app.post('/api/admin/commissions/:id/action', requireAdmin, async (req: AuthedRe
     const { id } = req.params;
     const { action, note } = req.body || {};
 
+    if (!isValidSafeId(id)) {
+      return res.status(400).json({ error: 'Invalid commission ID' });
+    }
     if (action !== 'approve' && action !== 'reverse') {
       return res.status(400).json({ error: 'Invalid commission action' });
     }
@@ -2006,6 +2585,9 @@ app.post('/api/admin/withdrawals/:id/action', requireAdmin, async (req: AuthedRe
     const { id } = req.params;
     const { action, payoutReference, adminNote } = req.body || {};
 
+    if (!isValidSafeId(id)) {
+      return res.status(400).json({ error: 'Invalid withdrawal ID' });
+    }
     if (!['approve', 'paid', 'reject'].includes(action)) {
       return res.status(400).json({ error: 'Invalid withdrawal action' });
     }
@@ -2216,6 +2798,9 @@ app.patch('/api/admin/packages/:id', requireAdmin, async (req: AuthedRequest, re
   try {
     const admin = req.currentUser!;
     const { id } = req.params;
+    if (!isValidSafeId(id)) {
+      return res.status(400).json({ error: 'Invalid package ID' });
+    }
     const body = req.body || {};
     const hasCoverUpdate = body.coverImageUrl !== undefined;
     const sanitizedCover = hasCoverUpdate ? sanitizeCoverUrl(body.coverImageUrl) : undefined;
@@ -2267,6 +2852,9 @@ app.delete('/api/admin/packages/:id', requireAdmin, async (req: AuthedRequest, r
   try {
     const admin = req.currentUser!;
     const { id } = req.params;
+    if (!isValidSafeId(id)) {
+      return res.status(400).json({ error: 'Invalid package ID' });
+    }
     await withDbLock((db) => {
       db.packages = db.packages.filter((p) => p.id !== id);
       db.packageCourses = db.packageCourses.filter((pc) => pc.packageId !== id);
@@ -2285,20 +2873,32 @@ app.post('/api/admin/courses', requireAdmin, async (req: AuthedRequest, res) => 
     const body = req.body || {};
     if (!body.title) return res.status(400).json({ error: 'Course title is required' });
 
+    const sanitizedLessons = Array.isArray(body.lessons)
+      ? body.lessons.map((les: any, idx: number) => ({
+          id: isValidSafeId(les?.id) ? les.id : genId('les'),
+          title: String(les?.title || `Lesson ${idx + 1}`).trim().slice(0, 160),
+          duration: String(les?.duration || '10:00').trim().slice(0, 32),
+          videoUrl: sanitizeWebUrl(les?.videoUrl || '', false),
+          summary: String(les?.summary || '').trim().slice(0, 500),
+          order: Number(les?.order) || idx + 1,
+        }))
+      : [];
+    const sanitizedThumbnail =
+      typeof body.thumbnail === 'string' && body.thumbnail.trim()
+        ? sanitizeWebUrl(body.thumbnail.trim(), true)
+        : '/src/assets/images/course_video_editing_1795281750455.jpg';
+
     const course = await withDbLock((db) => {
       const ts = nowIso();
       const created: Course = {
         id: genId('crs'),
-        title: String(body.title).trim(),
-        category: String(body.category || 'Digital Skills').trim(),
-        description: String(body.description || '').trim(),
-        thumbnail:
-          typeof body.thumbnail === 'string' && body.thumbnail.trim()
-            ? body.thumbnail.trim()
-            : '/src/assets/images/course_video_editing_1795281750455.jpg',
-        instructor: String(body.instructor || 'SavvvnLab Faculty').trim(),
+        title: String(body.title).trim().slice(0, 120),
+        category: String(body.category || 'Digital Skills').trim().slice(0, 60),
+        description: String(body.description || '').trim().slice(0, 1200),
+        thumbnail: sanitizedThumbnail,
+        instructor: String(body.instructor || 'SavvvnLab Faculty').trim().slice(0, 100),
         level: ['Beginner', 'Intermediate', 'Advanced'].includes(body.level) ? body.level : 'Beginner',
-        lessons: Array.isArray(body.lessons) ? body.lessons : [],
+        lessons: sanitizedLessons,
         active: body.active !== false,
         createdAt: ts,
         updatedAt: ts,
@@ -2318,19 +2918,37 @@ app.patch('/api/admin/courses/:id', requireAdmin, async (req: AuthedRequest, res
   try {
     const admin = req.currentUser!;
     const { id } = req.params;
+    if (!isValidSafeId(id)) {
+      return res.status(400).json({ error: 'Invalid course ID' });
+    }
     const body = req.body || {};
+
+    const sanitizedLessons = Array.isArray(body.lessons)
+      ? body.lessons.map((les: any, idx: number) => ({
+          id: isValidSafeId(les?.id) ? les.id : genId('les'),
+          title: String(les?.title || `Lesson ${idx + 1}`).trim().slice(0, 160),
+          duration: String(les?.duration || '10:00').trim().slice(0, 32),
+          videoUrl: sanitizeWebUrl(les?.videoUrl || '', false),
+          summary: String(les?.summary || '').trim().slice(0, 500),
+          order: Number(les?.order) || idx + 1,
+        }))
+      : null;
+    const sanitizedThumbnail =
+      typeof body.thumbnail === 'string' && body.thumbnail.trim()
+        ? sanitizeWebUrl(body.thumbnail.trim(), true)
+        : null;
 
     const course = await withDbLock((db) => {
       const item = db.courses.find((c) => c.id === id);
       if (!item) throw new Error('Course not found');
 
-      if (typeof body.title === 'string' && body.title.trim()) item.title = body.title.trim();
-      if (typeof body.category === 'string') item.category = body.category.trim();
-      if (typeof body.description === 'string') item.description = body.description.trim();
-      if (typeof body.thumbnail === 'string' && body.thumbnail.trim()) item.thumbnail = body.thumbnail.trim();
-      if (typeof body.instructor === 'string') item.instructor = body.instructor.trim();
+      if (typeof body.title === 'string' && body.title.trim()) item.title = body.title.trim().slice(0, 120);
+      if (typeof body.category === 'string') item.category = body.category.trim().slice(0, 60);
+      if (typeof body.description === 'string') item.description = body.description.trim().slice(0, 1200);
+      if (sanitizedThumbnail) item.thumbnail = sanitizedThumbnail;
+      if (typeof body.instructor === 'string') item.instructor = body.instructor.trim().slice(0, 100);
       if (['Beginner', 'Intermediate', 'Advanced'].includes(body.level)) item.level = body.level;
-      if (Array.isArray(body.lessons)) item.lessons = body.lessons;
+      if (sanitizedLessons) item.lessons = sanitizedLessons;
       if (typeof body.active === 'boolean') item.active = body.active;
       item.updatedAt = nowIso();
 
@@ -2348,6 +2966,9 @@ app.delete('/api/admin/courses/:id', requireAdmin, async (req: AuthedRequest, re
   try {
     const admin = req.currentUser!;
     const { id } = req.params;
+    if (!isValidSafeId(id)) {
+      return res.status(400).json({ error: 'Invalid course ID' });
+    }
     await withDbLock((db) => {
       db.courses = db.courses.filter((c) => c.id !== id);
       db.packageCourses = db.packageCourses.filter((pc) => pc.courseId !== id);
@@ -2395,6 +3016,9 @@ app.patch('/api/admin/members/:uid', requireAdmin, async (req: AuthedRequest, re
     const admin = req.currentUser!;
     const { uid } = req.params;
     const { status } = req.body || {};
+    if (!isValidSafeId(uid)) {
+      return res.status(400).json({ error: 'Invalid member UID' });
+    }
     if (status !== 'active' && status !== 'suspended') {
       return res.status(400).json({ error: 'Status must be active or suspended' });
     }
@@ -2448,6 +3072,9 @@ app.delete('/api/admin/offers/:id', requireAdmin, async (req: AuthedRequest, res
   try {
     const admin = req.currentUser!;
     const { id } = req.params;
+    if (!isValidSafeId(id)) {
+      return res.status(400).json({ error: 'Invalid offer ID' });
+    }
     await withDbLock((db) => {
       db.offers = db.offers.filter((o) => o.id !== id);
       addAuditLog(db, admin.uid, admin.email, 'OFFER_DELETED', `offers/${id}`, 'Removed offer');
@@ -2490,6 +3117,9 @@ app.post('/api/admin/support/:id/reply', requireAdmin, async (req: AuthedRequest
     const admin = req.currentUser!;
     const { id } = req.params;
     const { status, adminReply } = req.body || {};
+    if (!isValidSafeId(id)) {
+      return res.status(400).json({ error: 'Invalid ticket ID' });
+    }
 
     const ticket = await withDbLock((db) => {
       const t = db.supportTickets.find((item) => item.id === id);
@@ -2522,23 +3152,29 @@ app.put('/api/admin/settings', requireAdmin, async (req: AuthedRequest, res) => 
     const admin = req.currentUser!;
     const body = req.body || {};
 
+    const safeInstagram = typeof body.instagramUrl === 'string' ? sanitizeWebUrl(body.instagramUrl, false) : undefined;
+    const safeYoutube = typeof body.youtubeUrl === 'string' ? sanitizeWebUrl(body.youtubeUrl, false) : undefined;
+    const safeTelegram = typeof body.telegramUrl === 'string' ? sanitizeWebUrl(body.telegramUrl, false) : undefined;
+    const safeWhatsapp = typeof body.whatsappUrl === 'string' ? sanitizeWebUrl(body.whatsappUrl, false) : undefined;
+    const safeCustomQr = typeof body.customUpiQrUrl === 'string' ? sanitizeWebUrl(body.customUpiQrUrl, false) : undefined;
+
     const settings = await withDbLock((db) => {
       const s = db.settings;
-      if (typeof body.siteName === 'string' && body.siteName.trim()) s.siteName = body.siteName.trim();
-      if (typeof body.tagline === 'string') s.tagline = body.tagline.trim();
-      if (typeof body.heroTitle === 'string') s.heroTitle = body.heroTitle.trim();
-      if (typeof body.heroSubtitle === 'string') s.heroSubtitle = body.heroSubtitle.trim();
-      if (typeof body.aboutSummary === 'string') s.aboutSummary = body.aboutSummary.trim();
-      if (typeof body.supportEmail === 'string') s.supportEmail = body.supportEmail.trim();
-      if (typeof body.supportPhone === 'string') s.supportPhone = body.supportPhone.trim();
-      if (typeof body.instagramUrl === 'string') s.instagramUrl = body.instagramUrl.trim();
-      if (typeof body.youtubeUrl === 'string') s.youtubeUrl = body.youtubeUrl.trim();
-      if (typeof body.telegramUrl === 'string') s.telegramUrl = body.telegramUrl.trim();
-      if (typeof body.whatsappUrl === 'string') s.whatsappUrl = body.whatsappUrl.trim();
-      if (typeof body.upiId === 'string') s.upiId = body.upiId.trim();
-      if (typeof body.upiPayeeName === 'string') s.upiPayeeName = body.upiPayeeName.trim();
-      if (typeof body.upiInstructions === 'string') s.upiInstructions = body.upiInstructions.trim();
-      if (typeof body.customUpiQrUrl === 'string') s.customUpiQrUrl = body.customUpiQrUrl.trim();
+      if (typeof body.siteName === 'string' && body.siteName.trim()) s.siteName = body.siteName.trim().slice(0, 80);
+      if (typeof body.tagline === 'string') s.tagline = body.tagline.trim().slice(0, 160);
+      if (typeof body.heroTitle === 'string') s.heroTitle = body.heroTitle.trim().slice(0, 200);
+      if (typeof body.heroSubtitle === 'string') s.heroSubtitle = body.heroSubtitle.trim().slice(0, 500);
+      if (typeof body.aboutSummary === 'string') s.aboutSummary = body.aboutSummary.trim().slice(0, 1000);
+      if (typeof body.supportEmail === 'string') s.supportEmail = body.supportEmail.trim().slice(0, 254);
+      if (typeof body.supportPhone === 'string') s.supportPhone = body.supportPhone.trim().slice(0, 32);
+      if (safeInstagram !== undefined) s.instagramUrl = safeInstagram;
+      if (safeYoutube !== undefined) s.youtubeUrl = safeYoutube;
+      if (safeTelegram !== undefined) s.telegramUrl = safeTelegram;
+      if (safeWhatsapp !== undefined) s.whatsappUrl = safeWhatsapp;
+      if (typeof body.upiId === 'string') s.upiId = body.upiId.trim().slice(0, 120);
+      if (typeof body.upiPayeeName === 'string') s.upiPayeeName = body.upiPayeeName.trim().slice(0, 120);
+      if (typeof body.upiInstructions === 'string') s.upiInstructions = body.upiInstructions.trim().slice(0, 500);
+      if (safeCustomQr !== undefined) s.customUpiQrUrl = safeCustomQr;
       if (Number.isFinite(Number(body.defaultCommissionPercent))) {
         s.defaultCommissionPercent = Math.max(0, Math.min(80, Number(body.defaultCommissionPercent)));
       }

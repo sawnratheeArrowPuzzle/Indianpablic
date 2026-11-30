@@ -1,10 +1,28 @@
 export type UserRole = 'member' | 'admin';
 export type UserStatus = 'active' | 'suspended';
 
+export type AvatarGender = 'male' | 'female';
+export type AvatarFaceShape = 'oval' | 'round' | 'square' | 'heart' | 'diamond';
+export type AvatarEyeStyle = 'natural' | 'bright' | 'focused' | 'warm' | 'calm';
+export type AvatarClothingStyle = 'hoodie' | 'blazer' | 'collar_shirt' | 'crewneck' | 'turtleneck';
+
+export interface AvatarConfig {
+  gender: AvatarGender;
+  skinTone: string;
+  faceShape: AvatarFaceShape;
+  hairStyle: string;
+  hairColor: string;
+  eyeStyle: AvatarEyeStyle;
+  eyeColor: string;
+  clothing: AvatarClothingStyle;
+  clothingColor: string;
+}
+
 export interface UserProfile {
   uid: string;
   email: string;
   displayName: string;
+  avatarConfig?: AvatarConfig;
   photoURL?: string;
   photoRemoved?: boolean;
   phone?: string;
@@ -260,6 +278,7 @@ export interface AuditLog {
 export interface LeaderboardEntry {
   uid: string;
   displayName: string;
+  avatarConfig?: AvatarConfig;
   photoURL?: string;
   referralCode: string;
   totalCommission: number;
@@ -295,6 +314,7 @@ export interface PublicCatalogResponse {
 export interface MemberOverviewResponse {
   user: UserProfile;
   wallet: WalletSummary;
+  unlockedCourses: Course[];
   orders: Order[];
   payments: Payment[];
   commissions: CommissionEntry[];
@@ -306,7 +326,7 @@ export interface MemberOverviewResponse {
     directMembers: Array<{
       uid: string;
       displayName: string;
-      email: string;
+      email?: string;
       referralCode: string;
       unlockedCount: number;
       active: boolean;
@@ -359,3 +379,21 @@ export interface AdminOverviewResponse {
   adminAllowlist: string[];
   auditLogs: AuditLog[];
 }
+
+export interface CloudinaryStatusResponse {
+  configured: boolean;
+  source: 'env' | 'session' | 'none';
+  cloudName: string;
+  apiKeyMasked: string;
+  hasApiSecret: boolean;
+  envVarsConfigured: {
+    cloudName: boolean;
+    apiKey: boolean;
+    apiSecret: boolean;
+  };
+  canPersistEnvSecrets: boolean;
+  lastTestedAt: string | null;
+  lastTestOk: boolean | null;
+  lastTestError: string | null;
+}
+

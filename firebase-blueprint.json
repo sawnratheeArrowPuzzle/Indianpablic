@@ -8,6 +8,7 @@
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "email": { "type": "string", "format": "email", "maxLength": 254 },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "avatarConfig": { "type": "object", "description": "Customizable 3D avatar configuration" },
         "photoURL": { "type": "string", "maxLength": 2000 },
         "photoRemoved": { "type": "boolean" },
         "phone": { "type": "string", "maxLength": 32 },

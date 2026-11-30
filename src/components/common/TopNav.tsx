@@ -108,12 +108,12 @@ export const TopNav: React.FC<TopNavProps> = ({
           >
             {!user && authBusy ? (
               <span className="w-3.5 h-3.5 rounded-full border-2 border-white border-t-transparent animate-spin shrink-0" />
-            ) : user?.photoURL ? (
+            ) : user ? (
               <UserAvatar
-                src={user.photoURL}
+                avatarConfig={user.avatarConfig}
+                uid={user.uid}
                 name={user.displayName}
-                className="w-5 h-5 rounded-full object-cover border border-white/40 shrink-0"
-                fallbackClassName="w-5 h-5 rounded-full bg-white/20 text-white text-[10px] font-bold flex items-center justify-center shrink-0"
+                className="w-5 h-5 rounded-full border border-white/50 shrink-0"
               />
             ) : (
               <User className="w-4 h-4 shrink-0" />

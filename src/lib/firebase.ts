@@ -23,7 +23,8 @@ import {
 } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
 import { deleteCloudinaryImageByUrl, uploadImageToCloudinary } from './cloudinary';
-import type { Package, PackageCourse, UserProfile } from '../types/savvvn';
+import { normalizeAvatarConfig } from './avatarPresets';
+import type { AvatarConfig, Package, PackageCourse, UserProfile } from '../types/savvvn';
 
 interface FirebaseSingletons {
   app: FirebaseApp;
@@ -76,6 +77,8 @@ function createFirebaseSingletons(): FirebaseSingletons {
   }
 
   const provider = new GoogleAuthProvider();
+  provider.addScope('email');
+  provider.addScope('profile');
   provider.setCustomParameters({ prompt: 'select_account' });
 
   const singletons: FirebaseSingletons = {
@@ -97,30 +100,25 @@ export const db = singletons.db;
 export const auth = singletons.auth;
 export const googleProvider = singletons.googleProvider;
 
-export async function uploadProfilePicture(
-  uid: string,
-  blob: Blob,
-  mimeType: string,
-  onProgress?: (percent: number) => void
-): Promise<string> {
-  if (!auth.currentUser || auth.currentUser.uid !== uid) {
-    throw new Error('Please sign in with Google before updating your profile picture.');
-  }
-  const idToken = await auth.currentUser.getIdToken();
-  return await uploadImageToCloudinary({
-    blob,
-    mimeType,
-    signatureEndpoint: '/api/uploads/profile-signature',
-    idToken,
-    onProgress,
-  });
+export function prepareGoogleProvider(): GoogleAuthProvider {
+  googleProvider.setCustomParameters({ prompt: 'select_account' });
+  return googleProvider;
 }
 
-export async function deleteProfilePictureByUrl(url: string): Promise<void> {
-  if (!auth.currentUser || !url) return;
-  const idToken = await auth.currentUser.getIdToken().catch(() => '');
-  if (!idToken) return;
-  await deleteCloudinaryImageByUrl(url, idToken);
+function isAvatarConfigEqual(a?: AvatarConfig | null, b?: AvatarConfig | null): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.gender === b.gender &&
+    a.skinTone === b.skinTone &&
+    a.faceShape === b.faceShape &&
+    a.hairStyle === b.hairStyle &&
+    a.hairColor === b.hairColor &&
+    a.eyeStyle === b.eyeStyle &&
+    a.eyeColor === b.eyeColor &&
+    a.clothing === b.clothing &&
+    a.clothingColor === b.clothingColor
+  );
 }
 
 const firestoreProfileCache = new Map<string, UserProfile>();
@@ -132,15 +130,12 @@ const inFlightProfileSyncs = new Map<
 export function applyCachedFirestoreProfile(profile: UserProfile): UserProfile {
   const cached = firestoreProfileCache.get(profile.uid);
   if (!cached) return profile;
-  const cachedRemoved = Boolean(cached.photoRemoved);
-  const cachedPhoto = typeof cached.photoURL === 'string' ? cached.photoURL.trim() : '';
   return {
     ...profile,
     displayName: cached.displayName || profile.displayName,
     phone: cached.phone ?? profile.phone,
     upiId: cached.upiId ?? profile.upiId,
-    photoURL: cachedRemoved ? '' : cachedPhoto || profile.photoURL || '',
-    photoRemoved: cachedRemoved,
+    avatarConfig: cached.avatarConfig ?? profile.avatarConfig,
   };
 }
 
@@ -168,8 +163,7 @@ export async function loadOrSyncUserProfileWithFirestore(
   if (firestoreProfileCache.has(profile.uid)) {
     const merged = applyCachedFirestoreProfile(profile);
     const syncedFromFirestore =
-      merged.photoURL !== (profile.photoURL || '') ||
-      Boolean(merged.photoRemoved) !== Boolean(profile.photoRemoved) ||
+      !isAvatarConfigEqual(merged.avatarConfig, profile.avatarConfig) ||
       merged.displayName !== profile.displayName ||
       (merged.phone || '') !== (profile.phone || '') ||
       (merged.upiId || '') !== (profile.upiId || '');
@@ -186,13 +180,13 @@ export async function loadOrSyncUserProfileWithFirestore(
     try {
       const snap = await getDoc(userRef);
       const now = profile.updatedAt || new Date().toISOString();
+      const resolvedAvatar = normalizeAvatarConfig(profile.avatarConfig, profile.uid);
       if (!snap.exists()) {
         await setDoc(userRef, {
           uid: profile.uid,
           email: profile.email,
           displayName: profile.displayName,
-          photoURL: profile.photoURL ?? '',
-          photoRemoved: Boolean(profile.photoRemoved),
+          avatarConfig: resolvedAvatar,
           phone: profile.phone ?? '',
           role: profile.role,
           status: profile.status,
@@ -204,13 +198,18 @@ export async function loadOrSyncUserProfileWithFirestore(
           createdAt: profile.createdAt || now,
           updatedAt: now,
         });
-        firestoreProfileCache.set(profile.uid, profile);
-        return { profile, syncedFromFirestore: false };
+        const savedProfile: UserProfile = { ...profile, avatarConfig: resolvedAvatar };
+        firestoreProfileCache.set(profile.uid, savedProfile);
+        return { profile: savedProfile, syncedFromFirestore: false };
       }
 
       const fsData = snap.data() as Partial<UserProfile>;
-      const fsPhotoRemoved = Boolean(fsData.photoRemoved);
-      const fsPhotoUrl = typeof fsData.photoURL === 'string' ? fsData.photoURL.trim() : '';
+      const fsAvatar = fsData.avatarConfig
+        ? normalizeAvatarConfig(fsData.avatarConfig, profile.uid)
+        : profile.avatarConfig
+        ? normalizeAvatarConfig(profile.avatarConfig, profile.uid)
+        : undefined;
+
       const merged: UserProfile = {
         ...profile,
         displayName:
@@ -219,15 +218,13 @@ export async function loadOrSyncUserProfileWithFirestore(
             : profile.displayName,
         phone: typeof fsData.phone === 'string' ? fsData.phone : profile.phone,
         upiId: typeof fsData.upiId === 'string' ? fsData.upiId : profile.upiId,
-        photoURL: fsPhotoRemoved ? '' : fsPhotoUrl || profile.photoURL || '',
-        photoRemoved: fsPhotoRemoved,
+        avatarConfig: fsAvatar,
       };
 
       firestoreProfileCache.set(profile.uid, merged);
 
       const syncedFromFirestore =
-        merged.photoURL !== (profile.photoURL || '') ||
-        Boolean(merged.photoRemoved) !== Boolean(profile.photoRemoved) ||
+        !isAvatarConfigEqual(merged.avatarConfig, profile.avatarConfig) ||
         merged.displayName !== profile.displayName ||
         (merged.phone || '') !== (profile.phone || '') ||
         (merged.upiId || '') !== (profile.upiId || '');
@@ -252,6 +249,7 @@ export async function saveUserProfileToFirestore(profile: UserProfile): Promise<
   const userPath = `users/${profile.uid}`;
   const userRef = doc(db, 'users', profile.uid);
   const now = profile.updatedAt || new Date().toISOString();
+  const normalizedAvatar = normalizeAvatarConfig(profile.avatarConfig, profile.uid);
   try {
     const snap = await getDoc(userRef);
     if (!snap.exists()) {
@@ -259,8 +257,7 @@ export async function saveUserProfileToFirestore(profile: UserProfile): Promise<
         uid: profile.uid,
         email: profile.email,
         displayName: profile.displayName,
-        photoURL: profile.photoURL ?? '',
-        photoRemoved: Boolean(profile.photoRemoved),
+        avatarConfig: normalizedAvatar,
         phone: profile.phone ?? '',
         role: profile.role,
         status: profile.status,
@@ -277,18 +274,30 @@ export async function saveUserProfileToFirestore(profile: UserProfile): Promise<
         displayName: profile.displayName,
         phone: profile.phone ?? '',
         upiId: profile.upiId ?? '',
-        photoURL: profile.photoURL ?? '',
-        photoRemoved: Boolean(profile.photoRemoved),
+        avatarConfig: normalizedAvatar,
         updatedAt: now,
       });
     }
-    firestoreProfileCache.set(profile.uid, profile);
+    firestoreProfileCache.set(profile.uid, { ...profile, avatarConfig: normalizedAvatar });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (message.toLowerCase().includes('permission') || message.toLowerCase().includes('insufficient')) {
       handleFirestoreError(err, OperationType.WRITE, userPath);
     }
     throw new Error(`Could not save profile to Firestore: ${message}`);
+  }
+}
+
+export async function deleteUserProfileFromFirestore(uid: string): Promise<void> {
+  if (!auth.currentUser || auth.currentUser.uid !== uid) return;
+  const email = (auth.currentUser.email || '').trim().toLowerCase();
+  if (email === AUTHORIZED_ADMIN_EMAIL) return;
+  try {
+    await deleteDoc(doc(db, 'users', uid));
+  } catch (err) {
+    console.warn('Firestore profile delete skipped:', err instanceof Error ? err.message : err);
+  } finally {
+    clearFirestoreProfileCache(uid);
   }
 }
 

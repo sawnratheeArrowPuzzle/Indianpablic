@@ -1,16 +1,19 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut } from 'firebase/auth';
-import { AlertCircle, X } from 'lucide-react';
+import { AlertCircle, Check, Copy, ExternalLink, X } from 'lucide-react';
 import {
   AUTHORIZED_ADMIN_EMAIL,
   auth,
   clearFirestoreProfileCache,
-  googleProvider,
+  deleteUserProfileFromFirestore,
   loadOrSyncUserProfileWithFirestore,
+  prepareGoogleProvider,
 } from './lib/firebase';
+import { detectBrowserEnvironment } from './lib/browserEnv';
 import { api } from './services/api';
 import type { Package, PublicCatalogResponse, UserProfile } from './types/savvvn';
 import { BrandLogo } from './components/common/BrandLogo';
+import { ConfirmDialog } from './components/common/ConfirmDialog';
 import { TopNav, type PublicRoute } from './components/common/TopNav';
 import { Footer } from './components/common/Footer';
 import { HomePage } from './components/public/HomePage';
@@ -60,12 +63,20 @@ export function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [authNotice, setAuthNotice] = useState<string | null>(null);
+  const [inAppAuthModalOpen, setInAppAuthModalOpen] = useState(false);
+  const [inAppBannerDismissed, setInAppBannerDismissed] = useState(false);
+  const [copiedExternalUrl, setCopiedExternalUrl] = useState(false);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
+  const [logoutBusy, setLogoutBusy] = useState(false);
+
+  const browserEnv = useMemo(() => detectBrowserEnvironment(), []);
 
   const referralCodeRef = useRef(referralCode);
   referralCodeRef.current = referralCode;
 
   const authPopupLockRef = useRef(false);
   const manualSignInRef = useRef(false);
+  const pendingDestinationRef = useRef<PublicRoute | undefined>(undefined);
 
   const loadCatalog = useCallback(async () => {
     setCatalogError(null);
@@ -119,8 +130,7 @@ export function App() {
             displayName: mergedProfile.displayName,
             phone: mergedProfile.phone || '',
             upiId: mergedProfile.upiId || '',
-            photoURL: mergedProfile.photoURL || '',
-            photoRemoved: Boolean(mergedProfile.photoRemoved),
+            ...(mergedProfile.avatarConfig ? { avatarConfig: mergedProfile.avatarConfig } : {}),
           })
           .catch(() => undefined);
       }
@@ -183,7 +193,7 @@ export function App() {
     return catalog.packages[0] || null;
   }, [catalog, selectedPackageId]);
 
-  const handleGoogleSignIn = useCallback(
+  const executeGooglePopupSignIn = useCallback(
     async (destinationOnSuccess?: PublicRoute) => {
       if (authPopupLockRef.current) return;
       authPopupLockRef.current = true;
@@ -192,7 +202,9 @@ export function App() {
       setAuthNotice(null);
 
       try {
-        const credential = await signInWithPopup(auth, googleProvider);
+        const provider = prepareGoogleProvider();
+        const credential = await signInWithPopup(auth, provider);
+        setInAppAuthModalOpen(false);
         let savedRef = '';
         let pendingPkg = '';
         try {
@@ -230,18 +242,34 @@ export function App() {
         }
       } catch (err: any) {
         const code = err?.code || '';
+        const rawMsg = String(err?.message || '');
         if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-          setAuthNotice('Google login was cancelled before finishing.');
-        } else if (code === 'auth/popup-blocked') {
-          setAuthNotice(
-            'Sign-in popup was blocked by your browser. Please allow popups for this site and tap again.'
-          );
+          setAuthNotice('Google login was cancelled before finishing. Tap Login to choose your Google account.');
+        } else if (
+          code === 'auth/popup-blocked' ||
+          code === 'auth/operation-not-supported-in-this-environment' ||
+          code === 'auth/web-storage-unsupported' ||
+          /disallowed_useragent|web-storage/i.test(rawMsg)
+        ) {
+          if (browserEnv.isInAppBrowser) {
+            setInAppAuthModalOpen(true);
+            setAuthNotice(
+              `Google Sign-In is restricted inside the ${browserEnv.browserLabel}. Please open SavvvnLab in Chrome or your external browser.`
+            );
+          } else {
+            setAuthNotice(
+              'Sign-in popup was blocked by your browser. Please allow popups for SavvvnLab and tap Continue with Google again.'
+            );
+          }
         } else if (code === 'auth/network-request-failed') {
-          setAuthNotice('Network error during Google Sign-In. Please check your connection and try again.');
+          setAuthNotice('Network error during Google Sign-In. Please check your internet connection and try again.');
         } else if (code === 'auth/unauthorized-domain') {
-          setAuthNotice('This domain is not authorized for Google Sign-In in Firebase Auth.');
+          const host = typeof window !== 'undefined' ? window.location.hostname : '';
+          setAuthNotice(
+            `This domain (${host || 'current host'}) is not yet added to Firebase Authentication Authorized Domains.`
+          );
         } else {
-          setAuthNotice(err?.message || 'Google sign-in could not be completed. Please try again.');
+          setAuthNotice(rawMsg || 'Google sign-in could not be completed. Please try again.');
         }
       } finally {
         manualSignInRef.current = false;
@@ -249,8 +277,32 @@ export function App() {
         setAuthBusy(false);
       }
     },
-    [navigate, syncProfileInBackground]
+    [browserEnv.browserLabel, browserEnv.isInAppBrowser, navigate, syncProfileInBackground]
   );
+
+  const handleGoogleSignIn = useCallback(
+    async (destinationOnSuccess?: PublicRoute) => {
+      pendingDestinationRef.current = destinationOnSuccess;
+      if (browserEnv.isInAppBrowser) {
+        setInAppAuthModalOpen(true);
+        return;
+      }
+      await executeGooglePopupSignIn(destinationOnSuccess);
+    },
+    [browserEnv.isInAppBrowser, executeGooglePopupSignIn]
+  );
+
+  const handleCopyExternalLink = useCallback(async () => {
+    const urlToCopy =
+      typeof window !== 'undefined' ? window.location.href : browserEnv.currentUrl;
+    try {
+      await navigator.clipboard.writeText(urlToCopy);
+      setCopiedExternalUrl(true);
+      setTimeout(() => setCopiedExternalUrl(false), 2000);
+    } catch {
+      // Clipboard may be restricted in some embedded WebViews
+    }
+  }, [browserEnv.currentUrl]);
 
   const handleSelectPackage = useCallback(
     (pkg: Package) => {
@@ -291,17 +343,42 @@ export function App() {
     }
   }, [handleGoogleSignIn, navigate, user]);
 
-  const handleLogout = useCallback(async () => {
-    clearFirestoreProfileCache();
+  const executeLogout = useCallback(async () => {
+    setLogoutBusy(true);
+    try {
+      clearFirestoreProfileCache();
+      await signOut(auth);
+      setUser(null);
+      try {
+        sessionStorage.removeItem(SESSION_PKG_KEY);
+      } catch {
+        // Ignore storage error
+      }
+      setLogoutConfirmOpen(false);
+      navigate('home');
+    } finally {
+      setLogoutBusy(false);
+    }
+  }, [navigate]);
+
+  const requestLogout = useCallback(async () => {
+    setLogoutConfirmOpen(true);
+  }, []);
+
+  const handleDeleteMyAccount = useCallback(async () => {
+    if (!user) return;
+    await api.deleteMyAccount();
+    await deleteUserProfileFromFirestore(user.uid);
     await signOut(auth);
     setUser(null);
     try {
       sessionStorage.removeItem(SESSION_PKG_KEY);
+      sessionStorage.removeItem(SESSION_REF_KEY);
     } catch {
       // Ignore storage error
     }
     navigate('home');
-  }, [navigate]);
+  }, [navigate, user]);
 
   if (!catalog && !catalogError) {
     return (
@@ -315,35 +392,56 @@ export function App() {
     );
   }
 
+  const logoutDialog = (
+    <ConfirmDialog
+      open={logoutConfirmOpen}
+      title="Sign out of SavvvnLab?"
+      message="Are you sure you want to log out of your account on this device?"
+      confirmLabel="Yes, Sign Out"
+      cancelLabel="No, Stay Signed In"
+      tone="primary"
+      busy={logoutBusy}
+      onConfirm={executeLogout}
+      onCancel={() => setLogoutConfirmOpen(false)}
+    />
+  );
+
   // Full-screen Admin Console (strictly gated by server-verified sawn6849@gmail.com role)
   if (route === 'admin' && isAuthorizedAdmin(user) && user) {
     return (
-      <AdminPanel
-        user={user}
-        onOpenMemberDashboard={() => navigate('dashboard')}
-        onGoPublicHome={() => {
-          loadCatalog();
-          navigate('home');
-        }}
-        onLogout={handleLogout}
-      />
+      <>
+        <AdminPanel
+          user={user}
+          onOpenMemberDashboard={() => navigate('dashboard')}
+          onGoPublicHome={() => {
+            loadCatalog();
+            navigate('home');
+          }}
+          onLogout={requestLogout}
+        />
+        {logoutDialog}
+      </>
     );
   }
 
   // Full-screen Member Workspace
   if ((route === 'dashboard' || (route === 'admin' && user && !isAuthorizedAdmin(user))) && user && catalog) {
     return (
-      <MemberPortal
-        user={user}
-        catalog={catalog}
-        onRefreshUser={(updated) => setUser(updated)}
-        onBuyPackage={handleBuyPackage}
-        onOpenAdmin={() => {
-          if (isAuthorizedAdmin(user)) navigate('admin');
-        }}
-        onGoPublicHome={() => navigate('home')}
-        onLogout={handleLogout}
-      />
+      <>
+        <MemberPortal
+          user={user}
+          catalog={catalog}
+          onRefreshUser={(updated) => setUser(updated)}
+          onBuyPackage={handleBuyPackage}
+          onOpenAdmin={() => {
+            if (isAuthorizedAdmin(user)) navigate('admin');
+          }}
+          onGoPublicHome={() => navigate('home')}
+          onLogout={requestLogout}
+          onDeleteAccount={handleDeleteMyAccount}
+        />
+        {logoutDialog}
+      </>
     );
   }
 
@@ -405,6 +503,44 @@ export function App() {
         authBusy={authBusy}
         onAuthAction={handleTopNavAuthAction}
       />
+
+      {browserEnv.isInAppBrowser && !inAppBannerDismissed && !user && (
+        <div className="bg-[#0B1E36] text-white px-4 py-2 border-b border-slate-800">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span>
+              Opened in <strong>{browserEnv.browserLabel}</strong>. For one-tap Google account login, open in Chrome.
+            </span>
+            <div className="flex items-center gap-2">
+              {browserEnv.chromeIntentUrl ? (
+                <a
+                  href={browserEnv.chromeIntentUrl}
+                  className="px-3 py-1 rounded bg-[#FF6B00] hover:bg-[#ea580c] text-white font-semibold inline-flex items-center gap-1"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>Open in Chrome</span>
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleCopyExternalLink}
+                  className="px-3 py-1 rounded bg-[#FF6B00] hover:bg-[#ea580c] text-white font-semibold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  {copiedExternalUrl ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  <span>{copiedExternalUrl ? 'Link Copied' : 'Copy Link for Browser'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setInAppBannerDismissed(true)}
+                aria-label="Dismiss browser notice"
+                className="p-1 rounded hover:bg-slate-800 text-slate-300 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {authBusy && (
         <div className="bg-[#EEF2FF] border-b border-indigo-200 px-4 py-2">
@@ -564,6 +700,89 @@ export function App() {
         packages={catalog?.packages || []}
         settings={catalog?.settings || fallbackSettings}
       />
+
+      {inAppAuthModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 flex items-center justify-center p-4"
+          onClick={() => setInAppAuthModalOpen(false)}
+        >
+          <div
+            className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="font-display text-lg font-bold text-[#0B1E36]">
+                  Open in External Browser for Google Sign-In
+                </h2>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  You opened SavvvnLab inside the {browserEnv.browserLabel}. Google does not show your saved device accounts inside embedded app browsers and often displays an &ldquo;Email or phone&rdquo; screen or blocks login.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close modal"
+                onClick={() => setInAppAuthModalOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-[#F8FAFC] border border-slate-200 text-xs text-slate-700 space-y-1.5">
+              <div className="font-semibold text-[#0B1E36]">Recommended for 1-Tap Google Account Chooser:</div>
+              {browserEnv.chromeIntentUrl ? (
+                <p>Tap <strong>Open in Chrome</strong> below to switch directly to Chrome with your SavvvnLab link.</p>
+              ) : (
+                <p>
+                  Tap the <strong>&hellip;</strong> menu (or Share icon) and choose{' '}
+                  <strong>Open in external browser</strong> / <strong>Open in Safari</strong>, or copy the link below.
+                </p>
+              )}
+            </div>
+
+            <div className="space-y-2.5">
+              {browserEnv.chromeIntentUrl && (
+                <a
+                  href={browserEnv.chromeIntentUrl}
+                  className="w-full py-2.5 px-4 rounded-lg bg-[#FF6B00] hover:bg-[#ea580c] text-white text-sm font-semibold inline-flex items-center justify-center gap-2"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>Open in Chrome</span>
+                </a>
+              )}
+
+              <button
+                type="button"
+                onClick={handleCopyExternalLink}
+                className={`w-full py-2.5 px-4 rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 cursor-pointer ${
+                  browserEnv.chromeIntentUrl
+                    ? 'border border-slate-300 bg-white hover:bg-slate-50 text-[#0B1E36]'
+                    : 'bg-[#FF6B00] hover:bg-[#ea580c] text-white'
+                }`}
+              >
+                {copiedExternalUrl ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                <span>
+                  {copiedExternalUrl
+                    ? 'Link Copied! Paste in Chrome / Safari'
+                    : browserEnv.chromeIntentUrl
+                    ? 'Copy Website Link'
+                    : 'Continue in External Browser (Copy Link)'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                disabled={authBusy}
+                onClick={() => executeGooglePopupSignIn(pendingDestinationRef.current)}
+                className="w-full py-2 px-4 rounded-lg text-xs font-medium text-slate-600 hover:text-[#0B1E36] hover:bg-slate-100 cursor-pointer disabled:opacity-60"
+              >
+                {authBusy ? 'Trying Google Sign-In...' : 'Try Google Sign-In Here Anyway'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -29,13 +29,29 @@ service cloud.firestore {
     }
 
     // Validation helpers
+    function isValidAvatarConfig(cfg) {
+      return cfg is map &&
+        cfg.keys().hasAll(['gender', 'skinTone', 'faceShape', 'hairStyle', 'hairColor', 'eyeStyle', 'eyeColor', 'clothing', 'clothingColor']) &&
+        cfg.keys().hasOnly(['gender', 'skinTone', 'faceShape', 'hairStyle', 'hairColor', 'eyeStyle', 'eyeColor', 'clothing', 'clothingColor']) &&
+        cfg.gender in ['male', 'female'] &&
+        cfg.skinTone is string && cfg.skinTone.size() >= 2 && cfg.skinTone.size() <= 40 &&
+        cfg.faceShape in ['oval', 'round', 'square', 'heart', 'diamond'] &&
+        cfg.hairStyle is string && cfg.hairStyle.size() >= 2 && cfg.hairStyle.size() <= 40 &&
+        cfg.hairColor is string && cfg.hairColor.size() >= 2 && cfg.hairColor.size() <= 40 &&
+        cfg.eyeStyle in ['natural', 'bright', 'focused', 'warm', 'calm'] &&
+        cfg.eyeColor is string && cfg.eyeColor.size() >= 2 && cfg.eyeColor.size() <= 40 &&
+        cfg.clothing in ['hoodie', 'blazer', 'collar_shirt', 'crewneck', 'turtleneck'] &&
+        cfg.clothingColor is string && cfg.clothingColor.size() >= 2 && cfg.clothingColor.size() <= 40;
+    }
+
     function isValidUserCreate(data, userId) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'referralCode', 'createdAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'photoRemoved', 'phone', 'role', 'status', 'referralCode', 'referredByUid', 'referredByCode', 'upiId', 'unlockedPackageIds', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'avatarConfig', 'photoURL', 'photoRemoved', 'phone', 'role', 'status', 'referralCode', 'referredByUid', 'referredByCode', 'upiId', 'unlockedPackageIds', 'createdAt', 'updatedAt']) &&
         data.uid == userId &&
         data.uid == request.auth.uid &&
         data.email is string && data.email.size() <= 254 &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        (!('avatarConfig' in data) || isValidAvatarConfig(data.avatarConfig)) &&
         (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 2000)) &&
         (!('photoRemoved' in data) || data.photoRemoved is bool) &&
         data.role == 'member' &&
@@ -45,17 +61,19 @@ service cloud.firestore {
     }
 
     function isValidUserUpdate(data) {
-      return data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'photoRemoved', 'phone', 'role', 'status', 'referralCode', 'referredByUid', 'referredByCode', 'upiId', 'unlockedPackageIds', 'createdAt', 'updatedAt']) &&
+      return data.keys().hasOnly(['uid', 'email', 'displayName', 'avatarConfig', 'photoURL', 'photoRemoved', 'phone', 'role', 'status', 'referralCode', 'referredByUid', 'referredByCode', 'upiId', 'unlockedPackageIds', 'createdAt', 'updatedAt']) &&
         data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
         (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
         (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 120)) &&
+        (!('avatarConfig' in data) || isValidAvatarConfig(data.avatarConfig)) &&
         (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 2000)) &&
         (!('photoRemoved' in data) || data.photoRemoved is bool);
     }
 
-    function isValidOrderCreate(data) {
+    function isValidOrderCreate(data, orderId) {
       return data.keys().hasAll(['id', 'userId', 'packageId', 'amount', 'status', 'createdAt']) &&
         data.keys().hasOnly(['id', 'userId', 'userEmail', 'packageId', 'packageName', 'amount', 'sponsorUid', 'referralCode', 'status', 'createdAt', 'updatedAt']) &&
+        data.id == orderId &&
         data.userId == request.auth.uid &&
         data.packageId is string && data.packageId.size() <= 64 &&
         data.amount is number && data.amount > 0 &&
@@ -63,9 +81,10 @@ service cloud.firestore {
         data.createdAt is string && data.createdAt.size() <= 64;
     }
 
-    function isValidPaymentCreate(data) {
+    function isValidPaymentCreate(data, paymentId) {
       return data.keys().hasAll(['id', 'orderId', 'userId', 'amount', 'utr', 'status', 'createdAt']) &&
         data.keys().hasOnly(['id', 'orderId', 'userId', 'packageId', 'amount', 'utr', 'screenshotUrl', 'upiIdPaidTo', 'status', 'adminNote', 'verifiedBy', 'verifiedAt', 'createdAt']) &&
+        data.id == paymentId &&
         data.userId == request.auth.uid &&
         data.orderId is string && data.orderId.size() <= 64 &&
         data.amount is number && data.amount > 0 &&
@@ -74,9 +93,10 @@ service cloud.firestore {
         data.createdAt is string && data.createdAt.size() <= 64;
     }
 
-    function isValidWithdrawalCreate(data) {
+    function isValidWithdrawalCreate(data, withdrawalId) {
       return data.keys().hasAll(['id', 'userId', 'amount', 'upiId', 'status', 'createdAt']) &&
         data.keys().hasOnly(['id', 'userId', 'amount', 'upiId', 'status', 'payoutReference', 'adminNote', 'createdAt']) &&
+        data.id == withdrawalId &&
         data.userId == request.auth.uid &&
         data.amount is number && data.amount > 0 &&
         data.upiId is string && data.upiId.size() >= 3 && data.upiId.size() <= 120 &&
@@ -84,9 +104,10 @@ service cloud.firestore {
         data.createdAt is string && data.createdAt.size() <= 64;
     }
 
-    function isValidTicketCreate(data) {
+    function isValidTicketCreate(data, ticketId) {
       return data.keys().hasAll(['id', 'name', 'email', 'subject', 'message', 'status', 'createdAt']) &&
         data.keys().hasOnly(['id', 'userId', 'name', 'email', 'subject', 'message', 'status', 'adminReply', 'createdAt']) &&
+        data.id == ticketId &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
         data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 160 &&
@@ -116,13 +137,16 @@ service cloud.firestore {
           isSignedIn() &&
           request.auth.uid == userId &&
           isValidUserUpdate(incoming()) &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'upiId', 'photoURL', 'photoRemoved', 'updatedAt']) &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'phone', 'upiId', 'avatarConfig', 'photoURL', 'photoRemoved', 'updatedAt']) &&
+          incoming().uid == existing().uid &&
+          incoming().email == existing().email &&
+          incoming().createdAt == existing().createdAt &&
           incoming().role == existing().role &&
           incoming().status == existing().status &&
           incoming().referralCode == existing().referralCode
         )
       );
-      allow delete: if isAdmin() && isValidId(userId);
+      allow delete: if isValidId(userId) && (isAdmin() || (isSignedIn() && request.auth.uid == userId && !isAdmin()));
     }
 
     // 3. Public Catalog: Packages, Courses, PackageCourses, Website/UPI Public Settings
@@ -154,7 +178,7 @@ service cloud.firestore {
     match /orders/{orderId} {
       allow get: if isValidId(orderId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isValidId(orderId) && isSignedIn() && isValidOrderCreate(incoming());
+      allow create: if isValidId(orderId) && isSignedIn() && isValidOrderCreate(incoming(), orderId);
       allow update, delete: if isAdmin() && isValidId(orderId);
     }
 
@@ -162,7 +186,7 @@ service cloud.firestore {
     match /payments/{paymentId} {
       allow get: if isValidId(paymentId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isValidId(paymentId) && isSignedIn() && isValidPaymentCreate(incoming());
+      allow create: if isValidId(paymentId) && isSignedIn() && isValidPaymentCreate(incoming(), paymentId);
       allow update, delete: if isAdmin() && isValidId(paymentId);
     }
 
@@ -190,7 +214,7 @@ service cloud.firestore {
     match /withdrawals/{withdrawalId} {
       allow get: if isValidId(withdrawalId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isValidId(withdrawalId) && isSignedIn() && isValidWithdrawalCreate(incoming());
+      allow create: if isValidId(withdrawalId) && isSignedIn() && isValidWithdrawalCreate(incoming(), withdrawalId);
       allow update, delete: if isAdmin() && isValidId(withdrawalId);
     }
 
@@ -198,7 +222,7 @@ service cloud.firestore {
     match /notifications/{notificationId} {
       allow get: if isValidId(notificationId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow update: if isValidId(notificationId) && isSignedIn() && resource.data.userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow update: if isValidId(notificationId) && isSignedIn() && resource.data.userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['read']) && incoming().read is bool;
       allow create, delete: if isAdmin() && isValidId(notificationId);
     }
 
@@ -206,7 +230,7 @@ service cloud.firestore {
     match /supportTickets/{ticketId} {
       allow get: if isValidId(ticketId) && (isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid));
       allow list: if isAdmin() || (isSignedIn() && resource.data.userId == request.auth.uid);
-      allow create: if isValidId(ticketId) && isSignedIn() && isValidTicketCreate(incoming()) && incoming().userId == request.auth.uid;
+      allow create: if isValidId(ticketId) && isSignedIn() && isValidTicketCreate(incoming(), ticketId) && incoming().userId == request.auth.uid;
       allow update, delete: if isAdmin() && isValidId(ticketId);
     }
 

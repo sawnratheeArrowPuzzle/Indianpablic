@@ -12,6 +12,10 @@ import {
   Eye,
   EyeOff,
   Star,
+  Cloud,
+  Copy,
+  RefreshCw,
+  ShieldCheck,
 } from 'lucide-react';
 import { api } from '../../services/api';
 import {
@@ -20,13 +24,24 @@ import {
   syncPackageToFirestore,
   uploadPackageCover,
 } from '../../lib/firebase';
+import { ConfirmDialog } from '../common/ConfirmDialog';
 import { PackageCoverImage } from '../common/PackageCoverImage';
 import { PackageCoverCropModal } from './PackageCoverCropModal';
-import type { AdminOverviewResponse, Course, CourseLesson, Package } from '../../types/savvvn';
+import type {
+  AdminOverviewResponse,
+  CloudinaryStatusResponse,
+  Course,
+  CourseLesson,
+  Package,
+} from '../../types/savvvn';
 
 interface SharedAdminProps {
   data: AdminOverviewResponse;
   onReload: () => Promise<void>;
+}
+
+interface AdminPackagesProps extends SharedAdminProps {
+  onOpenCloudinarySetup?: () => void;
 }
 
 function isAcceptedPackageImage(file: File): boolean {
@@ -45,7 +60,11 @@ function isAcceptedPackageImage(file: File): boolean {
   return false;
 }
 
-export const AdminPackagesManager: React.FC<SharedAdminProps> = ({ data, onReload }) => {
+export const AdminPackagesManager: React.FC<AdminPackagesProps> = ({
+  data,
+  onReload,
+  onOpenCloudinarySetup,
+}) => {
   const [editing, setEditing] = useState<Partial<Package> | null>(null);
   const [selectedCourseIds, setSelectedCourseIds] = useState<string[]>([]);
   const [benefitsText, setBenefitsText] = useState('');
@@ -57,6 +76,8 @@ export const AdminPackagesManager: React.FC<SharedAdminProps> = ({ data, onReloa
   const [cropSourceFile, setCropSourceFile] = useState<File | null>(null);
   const [lastSelectedFile, setLastSelectedFile] = useState<File | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
+  const [pendingDeletePkg, setPendingDeletePkg] = useState<Package | null>(null);
+  const [confirmRemoveCoverOpen, setConfirmRemoveCoverOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const sortedPackages = [...data.packages].sort((a, b) => a.sortOrder - b.sortOrder);
@@ -284,14 +305,26 @@ export const AdminPackagesManager: React.FC<SharedAdminProps> = ({ data, onReloa
             Upload package covers to Cloudinary, reorder display position, or hide/enable packages publicly.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={openNew}
-          className="px-4 py-2 rounded-lg bg-[#0B1E36] hover:bg-[#132f53] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-        >
-          <Plus className="w-4 h-4" />
-          <span>Add Package</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenCloudinarySetup && (
+            <button
+              type="button"
+              onClick={onOpenCloudinarySetup}
+              className="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0B1E36] text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Cloud className="w-3.5 h-3.5 text-[#0D9488]" />
+              <span>Cloudinary Setup</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={openNew}
+            className="px-4 py-2 rounded-lg bg-[#0B1E36] hover:bg-[#132f53] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <Plus className="w-4 h-4" />
+            <span>Add Package</span>
+          </button>
+        </div>
       </div>
 
       {cropSourceFile && (
@@ -368,7 +401,7 @@ export const AdminPackagesManager: React.FC<SharedAdminProps> = ({ data, onReloa
                   <button
                     type="button"
                     disabled={uploadingCover}
-                    onClick={handleRemoveCover}
+                    onClick={() => setConfirmRemoveCoverOpen(true)}
                     className="px-3 py-2 rounded-lg border border-red-200 bg-white text-xs font-semibold text-red-600 hover:bg-red-50 inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -551,9 +584,20 @@ export const AdminPackagesManager: React.FC<SharedAdminProps> = ({ data, onReloa
           </div>
 
           {msg && (
-            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2">
-              <AlertCircle className="w-4 h-4 shrink-0" />
-              <span>{msg}</span>
+            <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{msg}</span>
+              </div>
+              {onOpenCloudinarySetup && /cloudinary|secret/i.test(msg) && (
+                <button
+                  type="button"
+                  onClick={onOpenCloudinarySetup}
+                  className="px-2.5 py-1 rounded bg-[#0B1E36] text-white text-[11px] font-semibold cursor-pointer"
+                >
+                  Open Cloudinary Setup
+                </button>
+              )}
             </div>
           )}
 
@@ -674,7 +718,7 @@ export const AdminPackagesManager: React.FC<SharedAdminProps> = ({ data, onReloa
                     <button
                       type="button"
                       disabled={busy}
-                      onClick={() => handleDelete(pkg)}
+                      onClick={() => setPendingDeletePkg(pkg)}
                       className="px-2.5 py-1.5 rounded-lg text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
                     >
                       Remove
@@ -686,6 +730,37 @@ export const AdminPackagesManager: React.FC<SharedAdminProps> = ({ data, onReloa
           })}
         </div>
       )}
+
+      <ConfirmDialog
+        open={confirmRemoveCoverOpen}
+        title="Remove package cover image?"
+        message="This will remove the current cover image from this package editor."
+        confirmLabel="Yes, Remove Cover"
+        cancelLabel="No, Keep Cover"
+        tone="danger"
+        onConfirm={async () => {
+          setConfirmRemoveCoverOpen(false);
+          await handleRemoveCover();
+        }}
+        onCancel={() => setConfirmRemoveCoverOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingDeletePkg)}
+        title={`Remove package "${pendingDeletePkg?.name || ''}"?`}
+        message="This permanently removes the package and its cover image from the website catalog. Existing member payment history remains intact."
+        confirmLabel="Yes, Remove Package"
+        cancelLabel="No, Cancel"
+        tone="danger"
+        busy={busy}
+        onConfirm={async () => {
+          if (!pendingDeletePkg) return;
+          const target = pendingDeletePkg;
+          setPendingDeletePkg(null);
+          await handleDelete(target);
+        }}
+        onCancel={() => setPendingDeletePkg(null)}
+      />
     </div>
   );
 };
@@ -695,6 +770,7 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
   const [lessons, setLessons] = useState<CourseLesson[]>([]);
   const [selectedPkgId, setSelectedPkgId] = useState<string>(data.packages[0]?.id || '');
   const [busy, setBusy] = useState(false);
+  const [pendingDeleteCourse, setPendingDeleteCourse] = useState<Course | null>(null);
 
   const openNewCourse = () => {
     setEditingCourse({
@@ -968,10 +1044,7 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
               </button>
               <button
                 type="button"
-                onClick={async () => {
-                  await api.deleteCourse(c.id);
-                  await onReload();
-                }}
+                onClick={() => setPendingDeleteCourse(c)}
                 className="px-3 py-1.5 rounded-lg text-xs font-semibold text-red-600 hover:bg-red-50 cursor-pointer"
               >
                 Delete
@@ -980,6 +1053,28 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
           </div>
         ))}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(pendingDeleteCourse)}
+        title={`Delete course "${pendingDeleteCourse?.title || ''}"?`}
+        message="This permanently removes this course and unlinks it from all learning packages."
+        confirmLabel="Yes, Delete Course"
+        cancelLabel="No, Cancel"
+        tone="danger"
+        busy={busy}
+        onConfirm={async () => {
+          if (!pendingDeleteCourse) return;
+          setBusy(true);
+          try {
+            await api.deleteCourse(pendingDeleteCourse.id);
+            setPendingDeleteCourse(null);
+            await onReload();
+          } finally {
+            setBusy(false);
+          }
+        }}
+        onCancel={() => setPendingDeleteCourse(null)}
+      />
 
       {/* Package -> Course Mapping Matrix */}
       <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
@@ -1299,6 +1394,7 @@ export const AdminCommunicationAndSecurity: React.FC<
 
   const [replyMap, setReplyMap] = useState<Record<string, { status: 'open' | 'in_progress' | 'resolved'; text: string }>>({});
   const [busy, setBusy] = useState(false);
+  const [pendingDeleteOfferId, setPendingDeleteOfferId] = useState<string | null>(null);
 
   if (mode === 'offers') {
     return (
@@ -1379,10 +1475,7 @@ export const AdminCommunicationAndSecurity: React.FC<
               </div>
               <button
                 type="button"
-                onClick={async () => {
-                  await api.deleteOffer(o.id);
-                  await onReload();
-                }}
+                onClick={() => setPendingDeleteOfferId(o.id)}
                 className="text-xs font-semibold text-red-600 h-fit cursor-pointer"
               >
                 Delete
@@ -1390,6 +1483,28 @@ export const AdminCommunicationAndSecurity: React.FC<
             </div>
           ))}
         </div>
+
+        <ConfirmDialog
+          open={Boolean(pendingDeleteOfferId)}
+          title="Delete promotional offer?"
+          message="This will remove the offer from the member dashboard immediately."
+          confirmLabel="Yes, Delete Offer"
+          cancelLabel="No, Cancel"
+          tone="danger"
+          busy={busy}
+          onConfirm={async () => {
+            if (!pendingDeleteOfferId) return;
+            setBusy(true);
+            try {
+              await api.deleteOffer(pendingDeleteOfferId);
+              setPendingDeleteOfferId(null);
+              await onReload();
+            } finally {
+              setBusy(false);
+            }
+          }}
+          onCancel={() => setPendingDeleteOfferId(null)}
+        />
       </div>
     );
   }
@@ -1567,3 +1682,451 @@ export const AdminCommunicationAndSecurity: React.FC<
     </div>
   );
 };
+
+export const AdminCloudinarySettings: React.FC = () => {
+  const [status, setStatus] = useState<CloudinaryStatusResponse | null>(null);
+  const [loadingStatus, setLoadingStatus] = useState(true);
+  const [cloudName, setCloudName] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [apiSecret, setApiSecret] = useState('');
+  const [showSecret, setShowSecret] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [testingExisting, setTestingExisting] = useState(false);
+  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [confirmClearSessionOpen, setConfirmClearSessionOpen] = useState(false);
+
+  const loadStatus = async () => {
+    setLoadingStatus(true);
+    try {
+      const res = await api.getCloudinaryStatus();
+      setStatus(res);
+      if (res.cloudName && res.cloudName.trim().toLowerCase() !== 'savvvnlab') {
+        setCloudName((prev) => prev || res.cloudName);
+      }
+    } catch (err: any) {
+      setFeedback({ ok: false, text: err?.message || 'Unable to load Cloudinary status.' });
+    } finally {
+      setLoadingStatus(false);
+    }
+  };
+
+  React.useEffect(() => {
+    void loadStatus();
+  }, []);
+
+  const handleSaveAndTest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await api.configureCloudinary({
+        cloudName: cloudName.trim(),
+        apiKey: apiKey.trim(),
+        apiSecret: apiSecret.trim(),
+      });
+      setStatus(res.status);
+      // Clear sensitive API Secret input from client state immediately after server verification
+      setApiSecret('');
+      setShowSecret(false);
+      setFeedback({ ok: true, text: res.message });
+    } catch (err: any) {
+      setFeedback({
+        ok: false,
+        text: err?.message || 'Could not verify Cloudinary credentials. Check your inputs and try again.',
+      });
+      await loadStatus();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTestExisting = async () => {
+    setTestingExisting(true);
+    setFeedback(null);
+    try {
+      const res = await api.testCloudinaryConnection();
+      setStatus(res.status);
+      setFeedback({
+        ok: res.ok,
+        text: res.message || res.error || 'Connection verified successfully.',
+      });
+    } catch (err: any) {
+      setFeedback({
+        ok: false,
+        text: err?.message || 'Active Cloudinary connection test failed.',
+      });
+      await loadStatus();
+    } finally {
+      setTestingExisting(false);
+    }
+  };
+
+  const handleClearFields = () => {
+    setCloudName('');
+    setApiKey('');
+    setApiSecret('');
+    setShowSecret(false);
+    setFeedback(null);
+  };
+
+  const handleClearSession = async () => {
+    setBusy(true);
+    setFeedback(null);
+    try {
+      const res = await api.clearCloudinarySession();
+      setStatus(res.status);
+      setCloudName(res.status.cloudName || '');
+      setApiKey('');
+      setApiSecret('');
+      setShowSecret(false);
+      setFeedback({
+        ok: true,
+        text: 'Session credentials cleared. Enter your Cloud Name, API Key, and API Secret below to configure again.',
+      });
+    } catch (err: any) {
+      setFeedback({ ok: false, text: err?.message || 'Unable to clear session configuration.' });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyEnvName = async (envName: string) => {
+    try {
+      await navigator.clipboard.writeText(envName);
+      setCopiedKey(envName);
+      setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      // Clipboard blocked in restricted browser contexts
+    }
+  };
+
+  const envVarsList: Array<{ key: string; isSet: boolean; hint: string }> = [
+    {
+      key: 'CLOUDINARY_CLOUD_NAME',
+      isSet: Boolean(status?.envVarsConfigured.cloudName),
+      hint: 'Your Cloudinary Cloud Name',
+    },
+    {
+      key: 'CLOUDINARY_API_KEY',
+      isSet: Boolean(status?.envVarsConfigured.apiKey),
+      hint: 'Your Cloudinary API Key',
+    },
+    {
+      key: 'CLOUDINARY_API_SECRET',
+      isSet: Boolean(status?.envVarsConfigured.apiSecret),
+      hint: 'Your Cloudinary API Secret (server-only)',
+    },
+  ];
+
+  return (
+    <div className="max-w-3xl space-y-6">
+      {/* Live Status Header Card */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-lg bg-[#0B1E36] text-white flex items-center justify-center shrink-0">
+              <Cloud className="w-5 h-5" />
+            </div>
+            <div>
+              <h2 className="font-display text-lg font-bold text-[#0B1E36]">
+                Cloudinary Media Configuration
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Used exclusively via signed server requests for Admin Package Cover Uploads.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {loadingStatus ? (
+              <span className="text-xs font-medium text-slate-500">Checking status...</span>
+            ) : status?.lastTestOk === false ? (
+              <span className="text-xs font-semibold px-2.5 py-1 rounded-md bg-red-50 border border-red-200 text-red-700 inline-flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5" />
+                <span>Verification Failed</span>
+              </span>
+            ) : status?.configured ? (
+              <span
+                className={`text-xs font-semibold px-2.5 py-1 rounded-md inline-flex items-center gap-1.5 ${
+                  status.source === 'env'
+                    ? 'bg-emerald-50 border border-emerald-200 text-emerald-700'
+                    : 'bg-teal-50 border border-teal-200 text-teal-800'
+                }`}
+              >
+                <Check className="w-3.5 h-3.5" />
+                <span>
+                  {status.source === 'env'
+                    ? 'Connected (Platform Secrets)'
+                    : 'Connected (Active Session)'}
+                </span>
+              </span>
+            ) : (
+              <span className="text-xs font-semibold px-2.5 py-1 rounded-md bg-amber-50 border border-amber-200 text-amber-800 inline-flex items-center gap-1.5">
+                <AlertCircle className="w-3.5 h-3.5" />
+                <span>Not Configured</span>
+              </span>
+            )}
+          </div>
+        </div>
+
+        {status?.lastTestOk === false && status?.lastTestError && (
+          <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-700 flex items-start gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>{status.lastTestError}</span>
+          </div>
+        )}
+
+        {/* Active Configuration Summary */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100 text-xs">
+          <div className="p-3 rounded-lg bg-[#F8FAFC] border border-slate-200">
+            <div className="text-slate-500">Active Cloud Name</div>
+            <div className="font-mono-num font-semibold text-[#0B1E36] mt-0.5">
+              {status?.cloudName || 'Not set'}
+            </div>
+          </div>
+          <div className="p-3 rounded-lg bg-[#F8FAFC] border border-slate-200">
+            <div className="text-slate-500">API Key</div>
+            <div className="font-mono-num font-semibold text-[#0B1E36] mt-0.5">
+              {status?.apiKeyMasked || 'Not set'}
+            </div>
+          </div>
+          <div className="p-3 rounded-lg bg-[#F8FAFC] border border-slate-200">
+            <div className="text-slate-500">API Secret</div>
+            <div className="font-semibold text-[#0B1E36] mt-0.5">
+              {status?.hasApiSecret ? 'Loaded on Server (Hidden)' : 'Not set'}
+            </div>
+          </div>
+        </div>
+
+        {(status?.configured || status?.lastTestedAt) && (
+          <div className="text-[11px] text-slate-500 flex flex-wrap items-center justify-between gap-2 pt-1">
+            <span>
+              {status?.lastTestedAt ? (
+                <>
+                  Last verified: {new Date(status.lastTestedAt).toLocaleString('en-IN')}{' '}
+                  {status.lastTestOk === true
+                    ? '· Connection Passed'
+                    : status.lastTestOk === false
+                    ? `· Failed (${status.lastTestError || 'error'})`
+                    : ''}
+                </>
+              ) : (
+                'Credentials loaded on server. Click Test Active Connection to verify.'
+              )}
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {status?.source === 'session' && (
+                <button
+                  type="button"
+                  disabled={busy || testingExisting}
+                  onClick={() => setConfirmClearSessionOpen(true)}
+                  className="px-3 py-1.5 rounded-lg border border-red-200 bg-white hover:bg-red-50 text-red-600 text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Reset Session Config</span>
+                </button>
+              )}
+              {status?.configured && (
+                <button
+                  type="button"
+                  disabled={testingExisting || busy}
+                  onClick={handleTestExisting}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-[#0B1E36] text-xs font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${testingExisting ? 'animate-spin' : ''}`} />
+                  <span>{testingExisting ? 'Testing...' : 'Test Active Connection'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Secure Input Form */}
+      <form
+        onSubmit={handleSaveAndTest}
+        autoComplete="off"
+        className="bg-white border border-slate-200 rounded-xl p-6 space-y-4"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h3 className="font-display text-base font-bold text-[#0B1E36]">
+              {status?.configured ? 'Enter or Replace Cloudinary Credentials' : 'Connect Cloudinary Account'}
+            </h3>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Enter your Cloud Name, API Key, and API Secret below to verify and activate uploads immediately. Your API Secret is never saved to browser storage, Firestore, or public responses.
+            </p>
+          </div>
+          {(cloudName || apiKey || apiSecret) && (
+            <button
+              type="button"
+              onClick={handleClearFields}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-[#0B1E36] cursor-pointer shrink-0"
+            >
+              Clear Fields
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">Cloud Name</label>
+            <input
+              type="text"
+              required
+              autoComplete="off"
+              placeholder="Enter Cloudinary Cloud Name"
+              value={cloudName}
+              onChange={(e) => setCloudName(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono-num text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-700 mb-1">API Key</label>
+            <input
+              type="text"
+              required
+              autoComplete="off"
+              placeholder="Enter Cloudinary API Key"
+              value={apiKey}
+              onChange={(e) => setApiKey(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-slate-300 font-mono-num text-sm"
+            />
+          </div>
+        </div>
+
+        <div>
+          <label className="block text-xs font-medium text-slate-700 mb-1">API Secret</label>
+          <div className="relative">
+            <input
+              type={showSecret ? 'text' : 'password'}
+              required
+              autoComplete="new-password"
+              placeholder="Enter Cloudinary API Secret"
+              value={apiSecret}
+              onChange={(e) => setApiSecret(e.target.value)}
+              className="w-full px-3 py-2 pr-10 rounded-lg border border-slate-300 font-mono-num text-sm"
+            />
+            <button
+              type="button"
+              aria-label={showSecret ? 'Hide API Secret' : 'Show API Secret'}
+              onClick={() => setShowSecret((prev) => !prev)}
+              className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-[#0B1E36] cursor-pointer"
+            >
+              {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+            </button>
+          </div>
+        </div>
+
+        {feedback && (
+          <div
+            className={`p-3 rounded-lg text-xs flex items-start gap-2 ${
+              feedback.ok
+                ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                : 'bg-red-50 border border-red-200 text-red-700'
+            }`}
+          >
+            {feedback.ok ? (
+              <Check className="w-4 h-4 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+            )}
+            <span>{feedback.text}</span>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-3 pt-1">
+          <button
+            type="submit"
+            disabled={busy || testingExisting}
+            className="px-5 py-2.5 rounded-lg bg-[#0D9488] hover:bg-[#0f766e] text-white text-xs font-semibold inline-flex items-center gap-2 disabled:opacity-60 cursor-pointer"
+          >
+            <ShieldCheck className="w-4 h-4" />
+            <span>{busy ? 'Testing & Activating...' : 'Save and Test Connection'}</span>
+          </button>
+          <span className="text-[11px] text-slate-500">
+            Admin-only access (`sawn6849@gmail.com`)
+          </span>
+        </div>
+      </form>
+
+      {/* Permanent Platform Secrets Setup Instructions */}
+      <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+        <div>
+          <h3 className="font-display text-base font-bold text-[#0B1E36]">
+            Permanent Environment Secrets Setup
+          </h3>
+          <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+            For security, web applications cannot write or overwrite platform Environment Secrets programmatically. Clicking{' '}
+            <strong>Save and Test Connection</strong> verifies and activates uploads immediately for the running server session. To make your credentials persist permanently across restarts and deployments, add these three Secrets in{' '}
+            <strong>AI Studio &rarr; Settings &rarr; Secrets</strong> (or{' '}
+            <strong>Netlify &rarr; Site Configuration &rarr; Environment Variables</strong>):
+          </p>
+        </div>
+
+        <div className="divide-y divide-slate-100 border border-slate-200 rounded-lg overflow-hidden">
+          {envVarsList.map((item) => (
+            <div
+              key={item.key}
+              className="px-4 py-3 bg-[#F8FAFC] flex flex-wrap items-center justify-between gap-2 text-xs"
+            >
+              <div>
+                <div className="flex items-center gap-2">
+                  <code className="font-mono-num font-bold text-[#0B1E36]">{item.key}</code>
+                  <span
+                    className={`font-semibold ${
+                      item.isSet ? 'text-emerald-700' : 'text-amber-700'
+                    }`}
+                  >
+                    {item.isSet ? '· Set in Environment' : '· Missing in Environment'}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-500 mt-0.5">{item.hint}</div>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleCopyEnvName(item.key)}
+                className="px-2.5 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-[#0B1E36] text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                {copiedKey === item.key ? (
+                  <>
+                    <Check className="w-3 h-3 text-emerald-600" />
+                    <span>Copied</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3 h-3" />
+                    <span>Copy Name</span>
+                  </>
+                )}
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <ol className="list-decimal list-inside text-xs text-slate-600 space-y-1.5">
+          <li>Open your workspace <strong>Settings &rarr; Secrets</strong> panel in AI Studio (or your deployment host environment variables).</li>
+          <li>Add <code>CLOUDINARY_CLOUD_NAME</code>, <code>CLOUDINARY_API_KEY</code>, and <code>CLOUDINARY_API_SECRET</code> using the exact names above.</li>
+          <li>Save the Secrets and return here to click <strong>Re-test Connection</strong> to confirm permanent environment status.</li>
+        </ol>
+      </div>
+
+      <ConfirmDialog
+        open={confirmClearSessionOpen}
+        title="Reset active Cloudinary session?"
+        message="This will clear the temporary in-memory Cloudinary credentials until you enter and verify them again."
+        confirmLabel="Yes, Reset Config"
+        cancelLabel="No, Keep Config"
+        tone="danger"
+        busy={busy}
+        onConfirm={async () => {
+          setConfirmClearSessionOpen(false);
+          await handleClearSession();
+        }}
+        onCancel={() => setConfirmClearSessionOpen(false)}
+      />
+    </div>
+  );
+};
+
