@@ -25,7 +25,10 @@ service cloud.firestore {
     }
 
     function isAdmin() {
-      return isSignedIn() && request.auth.token.email.lower() == 'sawn6849@gmail.com';
+      return isSignedIn() &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        request.auth.token.email.lower() == 'sawn6849@gmail.com';
     }
 
     // Validation helpers
@@ -44,18 +47,43 @@ service cloud.firestore {
         cfg.clothingColor is string && cfg.clothingColor.size() >= 2 && cfg.clothingColor.size() <= 40;
     }
 
+    function isValidUserFieldsCommon(data) {
+      return data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        (!('phone' in data) || (data.phone is string && data.phone.size() <= 32)) &&
+        (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 120)) &&
+        (!('referredByUid' in data) || (data.referredByUid is string && data.referredByUid.size() <= 128)) &&
+        (!('referredByCode' in data) || (data.referredByCode is string && data.referredByCode.size() <= 32)) &&
+        (!('avatarConfig' in data) || isValidAvatarConfig(data.avatarConfig)) &&
+        (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 2000)) &&
+        (!('photoRemoved' in data) || data.photoRemoved is bool) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
+    }
+
     function isValidUserCreate(data, userId) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'referralCode', 'createdAt']) &&
         data.keys().hasOnly(['uid', 'email', 'displayName', 'avatarConfig', 'photoURL', 'photoRemoved', 'phone', 'role', 'status', 'referralCode', 'referredByUid', 'referredByCode', 'upiId', 'unlockedPackageIds', 'createdAt', 'updatedAt']) &&
         data.uid == userId &&
         data.uid == request.auth.uid &&
-        data.email is string && data.email.size() <= 254 &&
-        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
-        (!('avatarConfig' in data) || isValidAvatarConfig(data.avatarConfig)) &&
-        (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 2000)) &&
-        (!('photoRemoved' in data) || data.photoRemoved is bool) &&
+        'email' in request.auth.token &&
+        request.auth.token.email is string &&
+        isValidUserFieldsCommon(data) &&
+        data.email.lower() == request.auth.token.email.lower() &&
         data.role == 'member' &&
         data.status == 'active' &&
+        (!('unlockedPackageIds' in data) || (data.unlockedPackageIds is list && data.unlockedPackageIds.size() == 0)) &&
+        data.referralCode is string && data.referralCode.size() >= 4 && data.referralCode.size() <= 32 &&
+        data.createdAt is string && data.createdAt.size() <= 64;
+    }
+
+    function isValidAdminUserCreate(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'referralCode', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'avatarConfig', 'photoURL', 'photoRemoved', 'phone', 'role', 'status', 'referralCode', 'referredByUid', 'referredByCode', 'upiId', 'unlockedPackageIds', 'createdAt', 'updatedAt']) &&
+        data.uid == userId &&
+        isValidUserFieldsCommon(data) &&
+        data.role in ['member', 'admin'] &&
+        data.status in ['active', 'suspended'] &&
+        (!('unlockedPackageIds' in data) || (data.unlockedPackageIds is list && data.unlockedPackageIds.size() <= 50)) &&
         data.referralCode is string && data.referralCode.size() >= 4 && data.referralCode.size() <= 32 &&
         data.createdAt is string && data.createdAt.size() <= 64;
     }
@@ -67,7 +95,8 @@ service cloud.firestore {
         (!('upiId' in data) || (data.upiId is string && data.upiId.size() <= 120)) &&
         (!('avatarConfig' in data) || isValidAvatarConfig(data.avatarConfig)) &&
         (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 2000)) &&
-        (!('photoRemoved' in data) || data.photoRemoved is bool);
+        (!('photoRemoved' in data) || data.photoRemoved is bool) &&
+        (!('updatedAt' in data) || (data.updatedAt is string && data.updatedAt.size() <= 64));
     }
 
     function isValidOrderCreate(data, orderId) {
@@ -105,9 +134,10 @@ service cloud.firestore {
     }
 
     function isValidTicketCreate(data, ticketId) {
-      return data.keys().hasAll(['id', 'name', 'email', 'subject', 'message', 'status', 'createdAt']) &&
+      return data.keys().hasAll(['id', 'userId', 'name', 'email', 'subject', 'message', 'status', 'createdAt']) &&
         data.keys().hasOnly(['id', 'userId', 'name', 'email', 'subject', 'message', 'status', 'adminReply', 'createdAt']) &&
         data.id == ticketId &&
+        data.userId is string && data.userId.size() <= 128 && data.userId == request.auth.uid &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
         data.subject is string && data.subject.size() >= 2 && data.subject.size() <= 160 &&
@@ -128,7 +158,7 @@ service cloud.firestore {
       allow get: if isValidId(userId) && (isAdmin() || (isSignedIn() && request.auth.uid == userId));
       allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
       allow create: if isValidId(userId) && isSignedIn() && (
-        (isAdmin() && incoming().uid == userId && incoming().keys().hasAll(['uid', 'email', 'displayName', 'role', 'status', 'referralCode', 'createdAt'])) ||
+        (isAdmin() && isValidAdminUserCreate(incoming(), userId)) ||
         isValidUserCreate(incoming(), userId)
       );
       allow update: if isValidId(userId) && (
@@ -143,7 +173,8 @@ service cloud.firestore {
           incoming().createdAt == existing().createdAt &&
           incoming().role == existing().role &&
           incoming().status == existing().status &&
-          incoming().referralCode == existing().referralCode
+          incoming().referralCode == existing().referralCode &&
+          ((!('unlockedPackageIds' in existing()) && !('unlockedPackageIds' in incoming())) || incoming().unlockedPackageIds == existing().unlockedPackageIds)
         )
       );
       allow delete: if isValidId(userId) && (isAdmin() || (isSignedIn() && request.auth.uid == userId && !isAdmin()));

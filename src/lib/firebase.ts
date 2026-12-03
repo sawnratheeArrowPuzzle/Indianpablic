@@ -105,6 +105,10 @@ export function prepareGoogleProvider(): GoogleAuthProvider {
   return googleProvider;
 }
 
+if (typeof window !== 'undefined') {
+  void testConnection();
+}
+
 function isAvatarConfigEqual(a?: AvatarConfig | null, b?: AvatarConfig | null): boolean {
   if (!a && !b) return true;
   if (!a || !b) return false;
@@ -231,8 +235,11 @@ export async function loadOrSyncUserProfileWithFirestore(
 
       return { profile: merged, syncedFromFirestore };
     } catch (err) {
-      console.warn('Firestore profile sync skipped:', err instanceof Error ? err.message : err);
-      return { profile, syncedFromFirestore: false };
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.toLowerCase().includes('permission') || message.toLowerCase().includes('insufficient')) {
+        handleFirestoreError(err, OperationType.WRITE, `users/${profile.uid}`);
+      }
+      throw new Error(`Could not sync profile with Firestore: ${message}`);
     } finally {
       inFlightProfileSyncs.delete(profile.uid);
     }
@@ -292,10 +299,15 @@ export async function deleteUserProfileFromFirestore(uid: string): Promise<void>
   if (!auth.currentUser || auth.currentUser.uid !== uid) return;
   const email = (auth.currentUser.email || '').trim().toLowerCase();
   if (email === AUTHORIZED_ADMIN_EMAIL) return;
+  const userPath = `users/${uid}`;
   try {
     await deleteDoc(doc(db, 'users', uid));
   } catch (err) {
-    console.warn('Firestore profile delete skipped:', err instanceof Error ? err.message : err);
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.toLowerCase().includes('permission') || message.toLowerCase().includes('insufficient')) {
+      handleFirestoreError(err, OperationType.DELETE, userPath);
+    }
+    throw new Error(`Could not remove profile from Firestore: ${message}`);
   } finally {
     clearFirestoreProfileCache(uid);
   }
@@ -382,7 +394,11 @@ export async function syncPackageToFirestore(
       );
     }
   } catch (err) {
-    console.warn('Firestore package sync skipped:', err instanceof Error ? err.message : err);
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.toLowerCase().includes('permission') || message.toLowerCase().includes('insufficient')) {
+      handleFirestoreError(err, OperationType.WRITE, `packages/${pkg.id}`);
+    }
+    throw new Error(`Could not sync package to Firestore: ${message}`);
   }
 }
 
@@ -394,7 +410,11 @@ export async function deletePackageFromFirestore(packageId: string): Promise<voi
   try {
     await deleteDoc(doc(db, 'packages', packageId));
   } catch (err) {
-    console.warn('Firestore package delete skipped:', err instanceof Error ? err.message : err);
+    const message = err instanceof Error ? err.message : String(err);
+    if (message.toLowerCase().includes('permission') || message.toLowerCase().includes('insufficient')) {
+      handleFirestoreError(err, OperationType.DELETE, `packages/${packageId}`);
+    }
+    throw new Error(`Could not delete package from Firestore: ${message}`);
   }
 }
 

@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Plus,
   Trash2,
@@ -279,7 +279,7 @@ export const AdminPackagesManager: React.FC<AdminPackagesProps> = ({
     setMsg(null);
     try {
       const res = await api.reorderPackages(nextOrder.map((p) => p.id));
-      await Promise.allSettled(res.packages.map((p) => syncPackageToFirestore(p)));
+      await Promise.all(res.packages.map((p) => syncPackageToFirestore(p)));
       await onReload();
     } catch (err: any) {
       setMsg(err?.message || 'Failed to update package display order');
@@ -781,6 +781,16 @@ export const AdminCoursesAndMappingManager: React.FC<SharedAdminProps> = ({ data
   const [busy, setBusy] = useState(false);
   const [courseError, setCourseError] = useState<string | null>(null);
   const [pendingDeleteCourse, setPendingDeleteCourse] = useState<Course | null>(null);
+
+  useEffect(() => {
+    if (!data.packages.length) {
+      setSelectedPkgId('');
+      return;
+    }
+    if (!data.packages.some((p) => p.id === selectedPkgId)) {
+      setSelectedPkgId(data.packages[0].id);
+    }
+  }, [data.packages, selectedPkgId]);
 
   const openNewCourse = () => {
     setCourseError(null);
@@ -1288,6 +1298,14 @@ export const AdminSettingsPanels: React.FC<
   const [form, setForm] = useState({ ...data.settings });
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    setForm({ ...data.settings });
+  }, [data.settings]);
+
+  useEffect(() => {
+    setMsg(null);
+  }, [mode]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();

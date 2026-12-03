@@ -162,20 +162,21 @@ export function App() {
   }, [loadCatalog]);
 
   const syncProfileInBackground = useCallback((profile: UserProfile) => {
-    void loadOrSyncUserProfileWithFirestore(profile).then(
-      ({ profile: mergedProfile, syncedFromFirestore }) => {
+    void loadOrSyncUserProfileWithFirestore(profile)
+      .then(async ({ profile: mergedProfile, syncedFromFirestore }) => {
         if (!syncedFromFirestore) return;
         setUser((prev) => (prev && prev.uid === mergedProfile.uid ? mergedProfile : prev));
-        void api
-          .updateProfile({
-            displayName: mergedProfile.displayName,
-            phone: mergedProfile.phone || '',
-            upiId: mergedProfile.upiId || '',
-            ...(mergedProfile.avatarConfig ? { avatarConfig: mergedProfile.avatarConfig } : {}),
-          })
-          .catch(() => undefined);
-      }
-    );
+        await api.updateProfile({
+          displayName: mergedProfile.displayName,
+          phone: mergedProfile.phone || '',
+          upiId: mergedProfile.upiId || '',
+          ...(mergedProfile.avatarConfig ? { avatarConfig: mergedProfile.avatarConfig } : {}),
+        });
+      })
+      .catch((err: any) => {
+        console.error('Background profile sync failed:', err);
+        setAuthNotice(err?.message || 'Profile synchronization encountered an error.');
+      });
   }, []);
 
   // Register Firebase Auth observer once (uses refs + single-flight deduplication so no duplicate session requests run)

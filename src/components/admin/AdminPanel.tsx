@@ -102,6 +102,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [lbRange, setLbRange] = useState<'days7' | 'days30' | 'allTime'>('allTime');
   const [cloudinaryStatus, setCloudinaryStatus] = useState<CloudinaryStatusResponse | null>(null);
+  const [cloudinaryLoadError, setCloudinaryLoadError] = useState<string | null>(null);
   const [confirmState, setConfirmState] = useState<{
     title: string;
     message: string;
@@ -122,13 +123,26 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
     setLoading(true);
     setError(null);
+    setCloudinaryLoadError(null);
     try {
-      const [res, cloudRes] = await Promise.all([
+      const [overviewResult, cloudResult] = await Promise.allSettled([
         api.getAdminOverview(),
-        api.getCloudinaryStatus().catch(() => null),
+        api.getCloudinaryStatus(),
       ]);
-      setData(res);
-      if (cloudRes) setCloudinaryStatus(cloudRes);
+      if (overviewResult.status === 'rejected') {
+        throw overviewResult.reason;
+      }
+      setData(overviewResult.value);
+      if (cloudResult.status === 'fulfilled') {
+        setCloudinaryStatus(cloudResult.value);
+      } else {
+        setCloudinaryStatus(null);
+        setCloudinaryLoadError(
+          cloudResult.reason instanceof Error
+            ? cloudResult.reason.message
+            : 'Unable to check Cloudinary status.'
+        );
+      }
     } catch (err: any) {
       setError(err?.message || 'Failed to load admin overview');
     } finally {
@@ -408,7 +422,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                         <Cloud className="w-4 h-4 text-[#0D9488]" />
                         <span>Cloudinary Media Storage:</span>
                       </strong>{' '}
-                      {cloudinaryStatus?.lastTestOk === false ? (
+                      {cloudinaryLoadError ? (
+                        <span className="text-red-700">{cloudinaryLoadError}</span>
+                      ) : cloudinaryStatus?.lastTestOk === false ? (
                         <span className="text-red-700">
                           {cloudinaryStatus.lastTestError || 'Cloudinary verification failed. Update your Cloud Name, API Key, and API Secret.'}
                         </span>

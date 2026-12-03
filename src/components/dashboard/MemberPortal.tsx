@@ -207,8 +207,8 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
       setLoading(false);
 
       if (!hasSyncedFirestoreProfile(data.user.uid)) {
-        void loadOrSyncUserProfileWithFirestore(data.user).then(
-          ({ profile: syncedUser, syncedFromFirestore }) => {
+        void loadOrSyncUserProfileWithFirestore(data.user)
+          .then(({ profile: syncedUser, syncedFromFirestore }) => {
             if (!syncedFromFirestore) return;
             setOverview((prev) => (prev ? { ...prev, user: syncedUser } : prev));
             onRefreshUser(syncedUser);
@@ -216,8 +216,14 @@ export const MemberPortal: React.FC<MemberPortalProps> = ({
             setProfPhone(syncedUser.phone || '');
             setProfUpi(syncedUser.upiId || '');
             setAvatarDraft(normalizeAvatarConfig(syncedUser.avatarConfig, syncedUser.uid));
-          }
-        );
+          })
+          .catch((syncErr: any) => {
+            console.error('Firestore profile sync failed:', syncErr);
+            setProfMsg({
+              type: 'err',
+              text: syncErr?.message || 'Could not synchronize profile with Firestore.',
+            });
+          });
       }
     } catch (err: any) {
       setError(err?.message || 'Could not load dashboard data');

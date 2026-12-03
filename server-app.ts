@@ -35,6 +35,31 @@ function isAuthorizedAdminEmail(email?: string | null): boolean {
   return (email || '').trim().toLowerCase() === OWNER_ADMIN_EMAIL;
 }
 
+app.disable('x-powered-by');
+
+function getTrustedRequestHosts(req: Request): string[] {
+  const candidates: string[] = [];
+  const rawHost = typeof req.headers.host === 'string' ? req.headers.host : '';
+  if (rawHost) {
+    candidates.push(rawHost.split(',')[0].trim().toLowerCase());
+  }
+  const envOrigins = [
+    process.env.APP_URL,
+    process.env.URL,
+    process.env.DEPLOY_PRIME_URL,
+    process.env.DEPLOY_URL,
+  ];
+  for (const raw of envOrigins) {
+    if (!raw || !raw.trim()) continue;
+    try {
+      candidates.push(new URL(raw.trim()).host.toLowerCase());
+    } catch {
+      // Ignore malformed env URL
+    }
+  }
+  return Array.from(new Set(candidates.filter(Boolean)));
+}
+
 function getAllowedOrigin(req: Request): string | null {
   const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
   if (!origin) return null;
@@ -43,29 +68,13 @@ function getAllowedOrigin(req: Request): string | null {
     if (parsedOrigin.protocol !== 'https:' && parsedOrigin.protocol !== 'http:') {
       return null;
     }
-    const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
-      .split(',')[0]
-      .trim()
-      .toLowerCase();
     const originHost = parsedOrigin.host.toLowerCase();
-    if (reqHost && originHost === reqHost) {
+    const trustedHosts = getTrustedRequestHosts(req);
+    if (trustedHosts.includes(originHost)) {
       return origin;
     }
-    if (
-      parsedOrigin.hostname === 'localhost' ||
-      parsedOrigin.hostname === '127.0.0.1'
-    ) {
+    if (parsedOrigin.hostname === 'localhost' || parsedOrigin.hostname === '127.0.0.1') {
       return origin;
-    }
-    const appUrl = (process.env.APP_URL || '').trim();
-    if (appUrl) {
-      try {
-        if (new URL(appUrl).origin === parsedOrigin.origin) {
-          return origin;
-        }
-      } catch {
-        // Ignore malformed APP_URL
-      }
     }
     return null;
   } catch {
@@ -81,17 +90,34 @@ app.use((req, res, next) => {
       ? suffix
       : `/api${suffix.startsWith('/') ? suffix : `/${suffix}`}`;
   }
+  const hasOriginHeader = typeof req.headers.origin === 'string' && req.headers.origin.trim().length > 0;
   const allowedOrigin = getAllowedOrigin(req);
   if (allowedOrigin) {
     res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
     res.setHeader('Vary', 'Origin');
   }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, PUT, DELETE, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (req.url.startsWith('/api')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+    res.setHeader('Pragma', 'no-cache');
+  }
   if (req.method === 'OPTIONS') {
+    if (hasOriginHeader && !allowedOrigin) {
+      return res.status(403).json({ error: 'Cross-origin preflight blocked' });
+    }
     return res.status(204).end();
+  }
+  if (
+    req.url.startsWith('/api') &&
+    hasOriginHeader &&
+    !allowedOrigin &&
+    ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)
+  ) {
+    return res.status(403).json({ error: 'Cross-origin request blocked' });
   }
   return next();
 });
@@ -149,6 +175,7 @@ const { dbFile: DB_FILE } = resolveDbPaths();
 
 interface SavvvnDatabase {
   users: UserProfile[];
+  deletedUserUids?: string[];
   packages: Package[];
   courses: Course[];
   packageCourses: PackageCourse[];
@@ -438,6 +465,7 @@ function createInitialDatabase(): SavvvnDatabase {
 
   return {
     users: [],
+    deletedUserUids: [],
     packages,
     courses,
     packageCourses,
@@ -491,11 +519,29 @@ function readDb(): SavvvnDatabase {
       if (parsed && Array.isArray(parsed.packages)) {
         // Enforce exclusive admin allowlist & roles while preserving all existing records
         parsed.adminAllowlist = [OWNER_ADMIN_EMAIL];
+        if (!Array.isArray(parsed.deletedUserUids)) {
+          parsed.deletedUserUids = [];
+        }
         if (Array.isArray(parsed.users)) {
-          parsed.users = parsed.users.map((u: UserProfile) => ({
-            ...u,
-            role: isAuthorizedAdminEmail(u.email) ? 'admin' : 'member',
-          }));
+          const seenUids = new Set<string>();
+          const dedupedUsers: UserProfile[] = [];
+          for (const rawUser of parsed.users as UserProfile[]) {
+            if (!rawUser || !rawUser.uid || seenUids.has(rawUser.uid)) continue;
+            seenUids.add(rawUser.uid);
+            dedupedUsers.push({
+              ...rawUser,
+              role: isAuthorizedAdminEmail(rawUser.email) ? 'admin' : 'member',
+              avatarConfig: rawUser.avatarConfig
+                ? normalizeAvatarConfig(rawUser.avatarConfig, rawUser.uid)
+                : getDefaultAvatarConfig(rawUser.uid),
+              unlockedPackageIds: Array.isArray(rawUser.unlockedPackageIds)
+                ? rawUser.unlockedPackageIds
+                : [],
+            });
+          }
+          parsed.users = dedupedUsers;
+        } else {
+          parsed.users = [];
         }
         if (parsed.settings) {
           if (!parsed.settings.upiId || !String(parsed.settings.upiId).trim()) {
@@ -752,18 +798,178 @@ async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction
   }
 }
 
+async function upsertVerifiedUserInDb(
+  db: SavvvnDatabase,
+  token: VerifiedFirebaseToken,
+  options?: { referralCode?: string; allowResurrectDeleted?: boolean }
+): Promise<UserProfile> {
+  const email = token.email.trim().toLowerCase();
+  const expectedRole: UserProfile['role'] =
+    token.emailVerified && isAuthorizedAdminEmail(email) ? 'admin' : 'member';
+  const cleanRef =
+    typeof options?.referralCode === 'string'
+      ? options.referralCode.trim().toUpperCase().slice(0, 32)
+      : '';
+
+  if (options?.allowResurrectDeleted && Array.isArray(db.deletedUserUids)) {
+    db.deletedUserUids = db.deletedUserUids.filter((id) => id !== token.uid);
+  }
+
+  if (!options?.allowResurrectDeleted && db.deletedUserUids?.includes(token.uid)) {
+    throw new Error('This account was deleted. Please sign in again to register a new profile.');
+  }
+
+  let user = db.users.find((u) => u.uid === token.uid);
+  const ts = nowIso();
+
+  if (!user) {
+    let sponsor: UserProfile | undefined;
+    if (cleanRef) {
+      sponsor = db.users.find(
+        (u) => u.referralCode === cleanRef && u.uid !== token.uid && u.status === 'active'
+      );
+    }
+
+    const paidPackageIds = Array.from(
+      new Set(
+        db.orders
+          .filter((o) => o.userId === token.uid && o.status === 'paid')
+          .map((o) => o.packageId)
+      )
+    );
+
+    user = {
+      uid: token.uid,
+      email,
+      displayName: (token.name || email.split('@')[0] || 'Member').trim().slice(0, 120),
+      avatarConfig: getDefaultAvatarConfig(token.uid),
+      phone: '',
+      role: expectedRole,
+      status: 'active',
+      referralCode: generateUniqueReferralCode(db),
+      referredByUid: sponsor ? sponsor.uid : null,
+      referredByCode: sponsor ? sponsor.referralCode : null,
+      upiId: '',
+      unlockedPackageIds: paidPackageIds,
+      createdAt: ts,
+      updatedAt: ts,
+    };
+    db.users.push(user);
+
+    if (sponsor) {
+      db.referrals.unshift({
+        id: genId('ref'),
+        sponsorUid: sponsor.uid,
+        sponsorName: sponsor.displayName,
+        sponsorEmail: sponsor.email,
+        referredUid: user.uid,
+        referredName: user.displayName,
+        referredEmail: user.email,
+        referralCode: sponsor.referralCode,
+        createdAt: ts,
+      });
+      addNotification(
+        db,
+        sponsor.uid,
+        'New Referral Joined',
+        `${user.displayName} joined SavvvnLab using your referral code ${sponsor.referralCode}.`,
+        'announcement'
+      );
+    }
+
+    addAuditLog(
+      db,
+      user.uid,
+      user.email,
+      'USER_REGISTERED',
+      `users/${user.uid}`,
+      `Role: ${user.role}`
+    );
+  } else {
+    let changed = false;
+    if (email && user.email !== email) {
+      user.email = email;
+      changed = true;
+    }
+    if (user.role !== expectedRole) {
+      user.role = expectedRole;
+      changed = true;
+    }
+    if (!user.avatarConfig) {
+      user.avatarConfig = getDefaultAvatarConfig(user.uid);
+      changed = true;
+    }
+    if (!Array.isArray(user.unlockedPackageIds)) {
+      user.unlockedPackageIds = [];
+      changed = true;
+    }
+    if (!user.referredByUid && cleanRef) {
+      const sponsor = db.users.find(
+        (u) => u.referralCode === cleanRef && u.uid !== user!.uid && u.status === 'active'
+      );
+      if (sponsor) {
+        user.referredByUid = sponsor.uid;
+        user.referredByCode = sponsor.referralCode;
+        db.referrals.unshift({
+          id: genId('ref'),
+          sponsorUid: sponsor.uid,
+          sponsorName: sponsor.displayName,
+          sponsorEmail: sponsor.email,
+          referredUid: user.uid,
+          referredName: user.displayName,
+          referredEmail: user.email,
+          referralCode: sponsor.referralCode,
+          createdAt: ts,
+        });
+        changed = true;
+      }
+    }
+    if (changed) {
+      user.updatedAt = ts;
+    }
+  }
+
+  return user;
+}
+
 async function requireMember(req: AuthedRequest, res: Response, next: NextFunction) {
-  await requireAuth(req, res, () => {
-    const db = readDb();
-    const user = db.users.find((u) => u.uid === req.authToken?.uid);
-    if (!user) {
-      return res.status(403).json({ error: 'User profile not initialized' });
+  await requireAuth(req, res, async () => {
+    try {
+      const token = req.authToken!;
+      const db = readDb();
+      let user = db.users.find((u) => u.uid === token.uid);
+
+      if (!user) {
+        if (db.deletedUserUids?.includes(token.uid)) {
+          return res.status(403).json({
+            error: 'This account was deleted. Please sign in again to register a new profile.',
+          });
+        }
+        // Atomically initialize verified profile under write lock (guards against cold starts or skipped /api/auth/session)
+        user = await withDbLock((lockedDb) =>
+          upsertVerifiedUserInDb(lockedDb, token, { allowResurrectDeleted: false })
+        );
+      } else {
+        const expectedRole: UserProfile['role'] =
+          token.emailVerified && isAuthorizedAdminEmail(token.email) ? 'admin' : 'member';
+        const tokenEmail = token.email.trim().toLowerCase();
+        if (user.role !== expectedRole || (tokenEmail && user.email !== tokenEmail)) {
+          user = await withDbLock((lockedDb) =>
+            upsertVerifiedUserInDb(lockedDb, token, { allowResurrectDeleted: false })
+          );
+        }
+      }
+
+      if (user.status === 'suspended') {
+        return res.status(403).json({ error: 'Account is currently suspended by administrator' });
+      }
+      req.currentUser = user;
+      return next();
+    } catch (err: any) {
+      return res.status(403).json({
+        error: err?.message || 'Unable to verify or initialize user profile.',
+      });
     }
-    if (user.status === 'suspended') {
-      return res.status(403).json({ error: 'Account is currently suspended by administrator' });
-    }
-    req.currentUser = user;
-    return next();
   });
 }
 
@@ -993,11 +1199,11 @@ app.get('/api/public/catalog', (_req, res) => {
 app.post('/api/public/contact', async (req, res) => {
   try {
     const { name, email, subject, message } = req.body || {};
+    const trimmedEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
     if (
       typeof name !== 'string' ||
       name.trim().length < 2 ||
-      typeof email !== 'string' ||
-      !email.includes('@') ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail) ||
       typeof subject !== 'string' ||
       subject.trim().length < 2 ||
       typeof message !== 'string' ||
@@ -1044,7 +1250,7 @@ app.post('/api/auth/session', requireAuth, async (req: AuthedRequest, res) => {
     const isAdminEmailFast = Boolean(token.emailVerified && isAuthorizedAdminEmail(email));
     const existingFast = currentDb.users.find((u) => u.uid === token.uid);
 
-    if (existingFast) {
+    if (existingFast && !currentDb.deletedUserUids?.includes(token.uid)) {
       if (existingFast.status === 'suspended') {
         return res.status(403).json({ error: 'Your account has been suspended by administrator.' });
       }
@@ -1064,93 +1270,12 @@ app.post('/api/auth/session', requireAuth, async (req: AuthedRequest, res) => {
       }
     }
 
-    const user = await withDbLock((db) => {
-      const isAdminEmail = Boolean(token.emailVerified && isAuthorizedAdminEmail(email));
-
-      let existing = db.users.find((u) => u.uid === token.uid);
-      const ts = nowIso();
-
-      if (!existing) {
-        let sponsor: UserProfile | undefined;
-        if (cleanRef) {
-          sponsor = db.users.find(
-            (u) => u.referralCode === cleanRef && u.uid !== token.uid && u.status === 'active'
-          );
-        }
-
-        existing = {
-          uid: token.uid,
-          email,
-          displayName: token.name || email.split('@')[0] || 'Member',
-          avatarConfig: getDefaultAvatarConfig(token.uid),
-          phone: '',
-          role: isAdminEmail ? 'admin' : 'member',
-          status: 'active',
-          referralCode: generateUniqueReferralCode(db),
-          referredByUid: sponsor ? sponsor.uid : null,
-          referredByCode: sponsor ? sponsor.referralCode : null,
-          upiId: '',
-          unlockedPackageIds: [],
-          createdAt: ts,
-          updatedAt: ts,
-        };
-        db.users.push(existing);
-
-        if (sponsor) {
-          const refRecord: Referral = {
-            id: genId('ref'),
-            sponsorUid: sponsor.uid,
-            sponsorName: sponsor.displayName,
-            sponsorEmail: sponsor.email,
-            referredUid: existing.uid,
-            referredName: existing.displayName,
-            referredEmail: existing.email,
-            referralCode: sponsor.referralCode,
-            createdAt: ts,
-          };
-          db.referrals.unshift(refRecord);
-          addNotification(
-            db,
-            sponsor.uid,
-            'New Referral Joined',
-            `${existing.displayName} joined SavvvnLab using your referral code ${sponsor.referralCode}.`,
-            'announcement'
-          );
-        }
-
-        addAuditLog(db, existing.uid, existing.email, 'USER_REGISTERED', `users/${existing.uid}`, `Role: ${existing.role}`);
-      } else {
-        existing.email = email || existing.email;
-        existing.role = isAdminEmail ? 'admin' : 'member';
-        if (!existing.avatarConfig) {
-          existing.avatarConfig = getDefaultAvatarConfig(existing.uid);
-        }
-        // Bind sponsor ONLY if user currently has no sponsor and no orders yet
-        if (!existing.referredByUid && cleanRef) {
-          const sponsor = db.users.find(
-            (u) => u.referralCode === cleanRef && u.uid !== existing!.uid && u.status === 'active'
-          );
-          if (sponsor) {
-            existing.referredByUid = sponsor.uid;
-            existing.referredByCode = sponsor.referralCode;
-            db.referrals.unshift({
-              id: genId('ref'),
-              sponsorUid: sponsor.uid,
-              sponsorName: sponsor.displayName,
-              sponsorEmail: sponsor.email,
-              referredUid: existing.uid,
-              referredName: existing.displayName,
-              referredEmail: existing.email,
-              referralCode: sponsor.referralCode,
-              createdAt: ts,
-            });
-          }
-        }
-        existing.updatedAt = ts;
-      }
-
-      return existing;
-    });
+    const user = await withDbLock((db) =>
+      upsertVerifiedUserInDb(db, token, {
+        referralCode: cleanRef,
+        allowResurrectDeleted: true,
+      })
+    );
 
     if (user.status === 'suspended') {
       return res.status(403).json({ error: 'Your account has been suspended by administrator.' });
@@ -1346,6 +1471,12 @@ app.delete('/api/me/account', requireMember, async (req: AuthedRequest, res) => 
 
       // Remove personal profile while preserving non-repudiation of historical financial records
       db.users.splice(targetIdx, 1);
+      if (!Array.isArray(db.deletedUserUids)) {
+        db.deletedUserUids = [];
+      }
+      if (!db.deletedUserUids.includes(current.uid)) {
+        db.deletedUserUids.push(current.uid);
+      }
 
       for (const ord of db.orders) {
         if (ord.userId === current.uid) {
@@ -1365,7 +1496,18 @@ app.delete('/api/me/account', requireMember, async (req: AuthedRequest, res) => 
           w.userEmail = 'deleted@redacted.local';
         }
       }
-      db.notifications = db.notifications.filter((n) => n.userId !== current.uid);
+      for (const ref of db.referrals) {
+        if (ref.referredUid === current.uid) {
+          ref.referredName = redactedLabel;
+          ref.referredEmail = 'deleted@redacted.local';
+        }
+      }
+      db.notifications = db.notifications
+        .filter((n) => n.userId !== current.uid)
+        .map((n) => ({
+          ...n,
+          readBy: n.readBy.filter((uid) => uid !== current.uid),
+        }));
       db.supportTickets = db.supportTickets.filter((t) => t.userId !== current.uid);
 
       addAuditLog(
@@ -2451,12 +2593,14 @@ app.post('/api/admin/orders/:id/refund', requireAdmin, async (req: AuthedRequest
         }
       }
 
+      const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim().slice(0, 500) : 'Order refunded';
+
       // Reverse associated commission if present
       const comm = db.commissionLedger.find((c) => c.orderId === order.id && c.status !== 'reversed');
       if (comm) {
         const wasApproved = comm.status === 'approved';
         comm.status = 'reversed';
-        comm.adminNote = typeof reason === 'string' ? reason : 'Order refunded';
+        comm.adminNote = cleanReason;
         if (wasApproved) {
           db.walletLedger.unshift({
             id: genId('WLG'),
@@ -2477,7 +2621,7 @@ app.post('/api/admin/orders/:id/refund', requireAdmin, async (req: AuthedRequest
         );
       }
 
-      addAuditLog(db, admin.uid, admin.email, 'ORDER_REFUNDED', `orders/${order.id}`, reason || 'Order refunded');
+      addAuditLog(db, admin.uid, admin.email, 'ORDER_REFUNDED', `orders/${order.id}`, cleanReason);
       return { order };
     });
 
@@ -2512,7 +2656,7 @@ app.post('/api/admin/commissions/:id/action', requireAdmin, async (req: AuthedRe
         entry.status = 'approved';
         entry.approvedBy = admin.email;
         entry.approvedAt = ts;
-        if (typeof note === 'string') entry.adminNote = note.trim();
+        if (typeof note === 'string') entry.adminNote = note.trim().slice(0, 500);
 
         // Guard against duplicate walletLedger credit for same commission
         const alreadyCredited = db.walletLedger.some(
@@ -2549,7 +2693,10 @@ app.post('/api/admin/commissions/:id/action', requireAdmin, async (req: AuthedRe
         if (entry.status === 'reversed') throw new Error('Commission already reversed');
         const wasApproved = entry.status === 'approved';
         entry.status = 'reversed';
-        entry.adminNote = typeof note === 'string' ? note.trim() : 'Reversed by admin';
+        entry.adminNote =
+          typeof note === 'string' && note.trim()
+            ? note.trim().slice(0, 500)
+            : 'Reversed by admin';
 
         if (wasApproved) {
           db.walletLedger.unshift({
@@ -2610,22 +2757,23 @@ app.post('/api/admin/withdrawals/:id/action', requireAdmin, async (req: AuthedRe
       }
 
       const ts = nowIso();
+      const safeNote = typeof adminNote === 'string' ? adminNote.trim().slice(0, 300) : '';
 
       if (action === 'approve') {
         if (w.status !== 'pending') throw new Error('Only pending withdrawals can be approved');
         w.status = 'approved';
-        w.adminNote = typeof adminNote === 'string' ? adminNote.trim() : '';
+        w.adminNote = safeNote;
         w.processedBy = admin.email;
         w.processedAt = ts;
         addAuditLog(db, admin.uid, admin.email, 'WITHDRAWAL_APPROVED', `withdrawals/${w.id}`, `₹${w.amount} for ${w.userEmail}`);
       } else if (action === 'paid') {
-        const ref = typeof payoutReference === 'string' ? payoutReference.trim() : '';
+        const ref = typeof payoutReference === 'string' ? payoutReference.trim().slice(0, 120) : '';
         if (ref.length < 4) {
           throw new Error('Payout UTR / transaction reference is required to mark Paid');
         }
         w.status = 'paid';
         w.payoutReference = ref;
-        w.adminNote = typeof adminNote === 'string' ? adminNote.trim() : '';
+        w.adminNote = safeNote;
         w.processedBy = admin.email;
         w.processedAt = ts;
 
@@ -2646,7 +2794,7 @@ app.post('/api/admin/withdrawals/:id/action', requireAdmin, async (req: AuthedRe
         );
       } else {
         w.status = 'rejected';
-        w.adminNote = typeof adminNote === 'string' ? adminNote.trim() : 'Rejected by admin';
+        w.adminNote = safeNote || 'Rejected by admin';
         w.processedBy = admin.email;
         w.processedAt = ts;
 
@@ -2696,22 +2844,21 @@ function sanitizeCoverUrl(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   const trimmed = raw.trim();
   if (!trimmed) return '';
-  if (trimmed.length > 2000) {
-    throw new Error('Cover image URL exceeds maximum allowed length');
-  }
-  if (trimmed.startsWith('https://') || trimmed.startsWith('http://')) {
-    return trimmed;
-  }
-  throw new Error('Cover image must be a valid https:// Cloudinary or web URL');
+  return sanitizeWebUrl(trimmed, false);
 }
 
 // Admin CRUD: Packages
 app.put('/api/admin/packages/reorder', requireAdmin, async (req: AuthedRequest, res) => {
   try {
     const admin = req.currentUser!;
-    const packageIds = Array.isArray(req.body?.packageIds)
-      ? req.body.packageIds.map((id: any) => String(id))
-      : [];
+    const rawIds = Array.isArray(req.body?.packageIds) ? req.body.packageIds : [];
+    const packageIds: string[] = [];
+    for (const rawId of rawIds) {
+      if (!isValidSafeId(rawId)) {
+        return res.status(400).json({ error: 'All packageIds must be valid safe identifiers' });
+      }
+      if (!packageIds.includes(rawId)) packageIds.push(rawId);
+    }
 
     if (!packageIds.length) {
       return res.status(400).json({ error: 'packageIds array is required' });
@@ -2748,42 +2895,76 @@ app.post('/api/admin/packages', requireAdmin, async (req: AuthedRequest, res) =>
   try {
     const admin = req.currentUser!;
     const body = req.body || {};
+    const name = typeof body.name === 'string' ? body.name.trim().slice(0, 100) : '';
     const price = Number(body.price);
-    if (!body.name || !Number.isFinite(price) || price <= 0) {
-      return res.status(400).json({ error: 'Package name and positive price are required' });
+    if (name.length < 2 || !Number.isFinite(price) || price <= 0) {
+      return res.status(400).json({ error: 'Package name (min 2 characters) and positive price are required' });
+    }
+    if (body.id !== undefined && !isValidSafeId(body.id)) {
+      return res.status(400).json({ error: 'Invalid package ID format' });
     }
     const coverImageUrl = sanitizeCoverUrl(body.coverImageUrl);
+    const hasCommission = body.commissionRate !== undefined && body.commissionRate !== null && body.commissionRate !== '';
+    const parsedCommission = hasCommission ? Number(body.commissionRate) : undefined;
+    if (parsedCommission !== undefined && (!Number.isFinite(parsedCommission) || parsedCommission < 0 || parsedCommission > 80)) {
+      return res.status(400).json({ error: 'Commission rate must be between 0 and 80%' });
+    }
+    const parsedOriginal =
+      body.originalPrice !== undefined && body.originalPrice !== null && body.originalPrice !== ''
+        ? Number(body.originalPrice)
+        : undefined;
+    if (parsedOriginal !== undefined && (!Number.isFinite(parsedOriginal) || parsedOriginal < 0)) {
+      return res.status(400).json({ error: 'Original price must be a positive number' });
+    }
+    const safeAccent =
+      typeof body.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.accentColor.trim())
+        ? body.accentColor.trim()
+        : '#0D9488';
 
     const pkg = await withDbLock((db) => {
+      const targetId = body.id && typeof body.id === 'string' ? body.id : genId('pkg');
+      if (db.packages.some((p) => p.id === targetId)) {
+        throw new Error(`Package with ID "${targetId}" already exists`);
+      }
       const ts = nowIso();
+      const rawSlug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64);
       const created: Package = {
-        id: body.id && typeof body.id === 'string' ? body.id : genId('pkg'),
-        slug: String(body.name).toLowerCase().replace(/[^a-z0-9]+/g, '-'),
-        name: String(body.name).trim(),
-        subtitle: String(body.subtitle || 'Skill Learning Package').trim(),
-        description: String(body.description || '').trim(),
-        price,
-        originalPrice: body.originalPrice ? Number(body.originalPrice) : undefined,
-        commissionRate: Number.isFinite(Number(body.commissionRate))
-          ? Number(body.commissionRate)
-          : db.settings.defaultCommissionPercent,
+        id: targetId,
+        slug: rawSlug || targetId.toLowerCase(),
+        name,
+        subtitle: String(body.subtitle || 'Skill Learning Package').trim().slice(0, 160),
+        description: String(body.description || '').trim().slice(0, 1200),
+        price: Number(price.toFixed(2)),
+        originalPrice: parsedOriginal && parsedOriginal > 0 ? Number(parsedOriginal.toFixed(2)) : undefined,
+        commissionRate:
+          parsedCommission !== undefined ? parsedCommission : db.settings.defaultCommissionPercent,
         benefits: Array.isArray(body.benefits)
-          ? body.benefits.map((b: any) => String(b).trim()).filter(Boolean)
+          ? body.benefits
+              .map((b: unknown) => String(b).trim().slice(0, 200))
+              .filter(Boolean)
+              .slice(0, 20)
           : [],
         coverImageUrl,
-        accentColor: String(body.accentColor || '#0D9488'),
+        accentColor: safeAccent,
         featured: Boolean(body.featured),
         active: body.active !== false,
-        sortOrder: Number(body.sortOrder) || db.packages.length + 1,
+        sortOrder:
+          Number.isFinite(Number(body.sortOrder)) && Number(body.sortOrder) >= 1
+            ? Math.round(Number(body.sortOrder))
+            : db.packages.length + 1,
         createdAt: ts,
         updatedAt: ts,
       };
       db.packages.push(created);
 
       if (Array.isArray(body.courseIds)) {
-        const validCourseIds = body.courseIds
-          .map((cid: any) => String(cid))
-          .filter((cid: string) => db.courses.some((c) => c.id === cid));
+        const validCourseIds = Array.from(
+          new Set(
+            body.courseIds
+              .filter((cid: unknown): cid is string => isValidSafeId(cid))
+              .filter((cid: string) => db.courses.some((c) => c.id === cid))
+          )
+        );
         validCourseIds.forEach((cid: string, idx: number) => {
           db.packageCourses.push({
             id: genId('pc'),
@@ -2814,27 +2995,62 @@ app.patch('/api/admin/packages/:id', requireAdmin, async (req: AuthedRequest, re
     const body = req.body || {};
     const hasCoverUpdate = body.coverImageUrl !== undefined;
     const sanitizedCover = hasCoverUpdate ? sanitizeCoverUrl(body.coverImageUrl) : undefined;
+    if (body.commissionRate !== undefined && body.commissionRate !== null) {
+      const rate = Number(body.commissionRate);
+      if (!Number.isFinite(rate) || rate < 0 || rate > 80) {
+        return res.status(400).json({ error: 'Commission rate must be between 0 and 80%' });
+      }
+    }
+    if (body.price !== undefined) {
+      const nextPrice = Number(body.price);
+      if (!Number.isFinite(nextPrice) || nextPrice <= 0) {
+        return res.status(400).json({ error: 'Package price must be a positive number' });
+      }
+    }
 
     const pkg = await withDbLock((db) => {
       const item = db.packages.find((p) => p.id === id);
       if (!item) throw new Error('Package not found');
 
-      if (typeof body.name === 'string' && body.name.trim()) item.name = body.name.trim();
-      if (typeof body.subtitle === 'string') item.subtitle = body.subtitle.trim();
-      if (typeof body.description === 'string') item.description = body.description.trim();
-      if (Number.isFinite(Number(body.price)) && Number(body.price) > 0) item.price = Number(body.price);
-      if (body.originalPrice !== undefined) item.originalPrice = Number(body.originalPrice) || undefined;
-      if (Number.isFinite(Number(body.commissionRate))) item.commissionRate = Number(body.commissionRate);
-      if (Array.isArray(body.benefits)) item.benefits = body.benefits.map((b: any) => String(b).trim()).filter(Boolean);
+      if (typeof body.name === 'string') {
+        const cleanName = body.name.trim().slice(0, 100);
+        if (cleanName.length < 2) throw new Error('Package name must be at least 2 characters');
+        item.name = cleanName;
+      }
+      if (typeof body.subtitle === 'string') item.subtitle = body.subtitle.trim().slice(0, 160);
+      if (typeof body.description === 'string') item.description = body.description.trim().slice(0, 1200);
+      if (body.price !== undefined) item.price = Number(Number(body.price).toFixed(2));
+      if (body.originalPrice !== undefined) {
+        const orig = Number(body.originalPrice);
+        item.originalPrice = Number.isFinite(orig) && orig > 0 ? Number(orig.toFixed(2)) : undefined;
+      }
+      if (body.commissionRate !== undefined && Number.isFinite(Number(body.commissionRate))) {
+        item.commissionRate = Number(body.commissionRate);
+      }
+      if (Array.isArray(body.benefits)) {
+        item.benefits = body.benefits
+          .map((b: unknown) => String(b).trim().slice(0, 200))
+          .filter(Boolean)
+          .slice(0, 20);
+      }
+      if (typeof body.accentColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(body.accentColor.trim())) {
+        item.accentColor = body.accentColor.trim();
+      }
       if (hasCoverUpdate) item.coverImageUrl = sanitizedCover;
       if (typeof body.featured === 'boolean') item.featured = body.featured;
       if (typeof body.active === 'boolean') item.active = body.active;
-      if (Number.isFinite(Number(body.sortOrder))) item.sortOrder = Number(body.sortOrder);
+      if (Number.isFinite(Number(body.sortOrder)) && Number(body.sortOrder) >= 1) {
+        item.sortOrder = Math.round(Number(body.sortOrder));
+      }
 
       if (Array.isArray(body.courseIds)) {
-        const validCourseIds = body.courseIds
-          .map((cid: any) => String(cid))
-          .filter((cid: string) => db.courses.some((c) => c.id === cid));
+        const validCourseIds = Array.from(
+          new Set(
+            body.courseIds
+              .filter((cid: unknown): cid is string => isValidSafeId(cid))
+              .filter((cid: string) => db.courses.some((c) => c.id === cid))
+          )
+        );
         db.packageCourses = db.packageCourses.filter((pc) => pc.packageId !== id);
         validCourseIds.forEach((cid: string, idx: number) => {
           db.packageCourses.push({
@@ -2866,6 +3082,8 @@ app.delete('/api/admin/packages/:id', requireAdmin, async (req: AuthedRequest, r
       return res.status(400).json({ error: 'Invalid package ID' });
     }
     await withDbLock((db) => {
+      const exists = db.packages.some((p) => p.id === id);
+      if (!exists) throw new Error('Package not found');
       db.packages = db.packages.filter((p) => p.id !== id);
       db.packageCourses = db.packageCourses.filter((pc) => pc.packageId !== id);
       addAuditLog(db, admin.uid, admin.email, 'PACKAGE_DELETED', `packages/${id}`, 'Deleted package');
@@ -2881,16 +3099,19 @@ app.post('/api/admin/courses', requireAdmin, async (req: AuthedRequest, res) => 
   try {
     const admin = req.currentUser!;
     const body = req.body || {};
-    if (!body.title) return res.status(400).json({ error: 'Course title is required' });
+    const title = typeof body.title === 'string' ? body.title.trim().slice(0, 120) : '';
+    if (title.length < 2) {
+      return res.status(400).json({ error: 'Course title (min 2 characters) is required' });
+    }
 
     const sanitizedLessons = Array.isArray(body.lessons)
-      ? body.lessons.map((les: any, idx: number) => ({
+      ? body.lessons.slice(0, 100).map((les: any, idx: number) => ({
           id: isValidSafeId(les?.id) ? les.id : genId('les'),
           title: String(les?.title || `Lesson ${idx + 1}`).trim().slice(0, 160),
           duration: String(les?.duration || '10:00').trim().slice(0, 32),
           videoUrl: sanitizeLessonVideoUrl(les?.videoUrl || ''),
           summary: String(les?.summary || '').trim().slice(0, 500),
-          order: Number(les?.order) || idx + 1,
+          order: Number.isFinite(Number(les?.order)) && Number(les?.order) >= 1 ? Math.round(Number(les.order)) : idx + 1,
         }))
       : [];
     const sanitizedThumbnail =
@@ -2902,7 +3123,7 @@ app.post('/api/admin/courses', requireAdmin, async (req: AuthedRequest, res) => 
       const ts = nowIso();
       const created: Course = {
         id: genId('crs'),
-        title: String(body.title).trim().slice(0, 120),
+        title,
         category: String(body.category || 'Digital Skills').trim().slice(0, 60),
         description: String(body.description || '').trim().slice(0, 1200),
         thumbnail: sanitizedThumbnail,
@@ -2934,13 +3155,13 @@ app.patch('/api/admin/courses/:id', requireAdmin, async (req: AuthedRequest, res
     const body = req.body || {};
 
     const sanitizedLessons = Array.isArray(body.lessons)
-      ? body.lessons.map((les: any, idx: number) => ({
+      ? body.lessons.slice(0, 100).map((les: any, idx: number) => ({
           id: isValidSafeId(les?.id) ? les.id : genId('les'),
           title: String(les?.title || `Lesson ${idx + 1}`).trim().slice(0, 160),
           duration: String(les?.duration || '10:00').trim().slice(0, 32),
           videoUrl: sanitizeLessonVideoUrl(les?.videoUrl || ''),
           summary: String(les?.summary || '').trim().slice(0, 500),
-          order: Number(les?.order) || idx + 1,
+          order: Number.isFinite(Number(les?.order)) && Number(les?.order) >= 1 ? Math.round(Number(les.order)) : idx + 1,
         }))
       : null;
     const sanitizedThumbnail =
@@ -2952,7 +3173,11 @@ app.patch('/api/admin/courses/:id', requireAdmin, async (req: AuthedRequest, res
       const item = db.courses.find((c) => c.id === id);
       if (!item) throw new Error('Course not found');
 
-      if (typeof body.title === 'string' && body.title.trim()) item.title = body.title.trim().slice(0, 120);
+      if (typeof body.title === 'string') {
+        const cleanTitle = body.title.trim().slice(0, 120);
+        if (cleanTitle.length < 2) throw new Error('Course title must be at least 2 characters');
+        item.title = cleanTitle;
+      }
       if (typeof body.category === 'string') item.category = body.category.trim().slice(0, 60);
       if (typeof body.description === 'string') item.description = body.description.trim().slice(0, 1200);
       if (sanitizedThumbnail) item.thumbnail = sanitizedThumbnail;
@@ -2980,6 +3205,8 @@ app.delete('/api/admin/courses/:id', requireAdmin, async (req: AuthedRequest, re
       return res.status(400).json({ error: 'Invalid course ID' });
     }
     await withDbLock((db) => {
+      const exists = db.courses.some((c) => c.id === id);
+      if (!exists) throw new Error('Course not found');
       db.courses = db.courses.filter((c) => c.id !== id);
       db.packageCourses = db.packageCourses.filter((pc) => pc.courseId !== id);
       addAuditLog(db, admin.uid, admin.email, 'COURSE_DELETED', `courses/${id}`, 'Deleted course');
@@ -2994,23 +3221,38 @@ app.put('/api/admin/package-courses', requireAdmin, async (req: AuthedRequest, r
   try {
     const admin = req.currentUser!;
     const { packageId, courseIds } = req.body || {};
-    if (typeof packageId !== 'string' || !Array.isArray(courseIds)) {
-      return res.status(400).json({ error: 'packageId and courseIds[] are required' });
+    if (!isValidSafeId(packageId) || !Array.isArray(courseIds)) {
+      return res.status(400).json({ error: 'Valid packageId and courseIds[] are required' });
     }
+    const cleanCourseIds = Array.from(
+      new Set(courseIds.filter((cid: unknown): cid is string => isValidSafeId(cid)))
+    );
 
     const updated = await withDbLock((db) => {
+      if (!db.packages.some((p) => p.id === packageId)) {
+        throw new Error('Target package not found');
+      }
       db.packageCourses = db.packageCourses.filter((pc) => pc.packageId !== packageId);
-      courseIds.forEach((cid: string, index: number) => {
+      let mappedCount = 0;
+      cleanCourseIds.forEach((cid: string) => {
         if (db.courses.some((c) => c.id === cid)) {
+          mappedCount += 1;
           db.packageCourses.push({
             id: `pc-${packageId}-${cid}`,
             packageId,
             courseId: cid,
-            sortOrder: index + 1,
+            sortOrder: mappedCount,
           });
         }
       });
-      addAuditLog(db, admin.uid, admin.email, 'PACKAGE_COURSES_UPDATED', `packages/${packageId}`, `Mapped ${courseIds.length} courses`);
+      addAuditLog(
+        db,
+        admin.uid,
+        admin.email,
+        'PACKAGE_COURSES_UPDATED',
+        `packages/${packageId}`,
+        `Mapped ${mappedCount} courses`
+      );
       return db.packageCourses;
     });
 
@@ -3055,15 +3297,19 @@ app.post('/api/admin/offers', requireAdmin, async (req: AuthedRequest, res) => {
   try {
     const admin = req.currentUser!;
     const { title, description, highlight, validUntil } = req.body || {};
-    if (!title || !description) return res.status(400).json({ error: 'Title and description required' });
+    const cleanTitle = typeof title === 'string' ? title.trim().slice(0, 140) : '';
+    const cleanDesc = typeof description === 'string' ? description.trim().slice(0, 800) : '';
+    if (cleanTitle.length < 2 || cleanDesc.length < 2) {
+      return res.status(400).json({ error: 'Offer title and description are required' });
+    }
 
     const offer = await withDbLock((db) => {
       const created: OfferItem = {
         id: genId('ofr'),
-        title: String(title).trim(),
-        description: String(description).trim(),
-        highlight: String(highlight || 'Limited Offer').trim(),
-        validUntil: String(validUntil || 'Ongoing').trim(),
+        title: cleanTitle,
+        description: cleanDesc,
+        highlight: String(highlight || 'Limited Offer').trim().slice(0, 80),
+        validUntil: String(validUntil || 'Ongoing').trim().slice(0, 80),
         active: true,
         createdAt: nowIso(),
       };
@@ -3086,6 +3332,8 @@ app.delete('/api/admin/offers/:id', requireAdmin, async (req: AuthedRequest, res
       return res.status(400).json({ error: 'Invalid offer ID' });
     }
     await withDbLock((db) => {
+      const exists = db.offers.some((o) => o.id === id);
+      if (!exists) throw new Error('Offer not found');
       db.offers = db.offers.filter((o) => o.id !== id);
       addAuditLog(db, admin.uid, admin.email, 'OFFER_DELETED', `offers/${id}`, 'Removed offer');
     });
@@ -3099,19 +3347,31 @@ app.post('/api/admin/notifications/broadcast', requireAdmin, async (req: AuthedR
   try {
     const admin = req.currentUser!;
     const { userId, title, message } = req.body || {};
-    if (!title || !message) return res.status(400).json({ error: 'Title and message are required' });
+    const cleanTitle = typeof title === 'string' ? title.trim().slice(0, 140) : '';
+    const cleanMessage = typeof message === 'string' ? message.trim().slice(0, 1000) : '';
+    if (cleanTitle.length < 2 || cleanMessage.length < 2) {
+      return res.status(400).json({ error: 'Notification title and message are required' });
+    }
+    const targetUserId = typeof userId === 'string' && userId.trim() ? userId.trim() : 'all';
+    if (targetUserId !== 'all' && !isValidSafeId(targetUserId)) {
+      return res.status(400).json({ error: 'Invalid target member identifier' });
+    }
 
     const notification = await withDbLock((db) => {
+      if (targetUserId !== 'all' && !db.users.some((u) => u.uid === targetUserId)) {
+        throw new Error('Target member not found');
+      }
       const created: NotificationItem = {
         id: genId('ntf'),
-        userId: userId && typeof userId === 'string' ? userId : 'all',
-        title: String(title).trim(),
-        message: String(message).trim(),
+        userId: targetUserId,
+        title: cleanTitle,
+        message: cleanMessage,
         category: 'announcement',
         readBy: [],
         createdAt: nowIso(),
       };
       db.notifications.unshift(created);
+      if (db.notifications.length > 300) db.notifications.length = 300;
       addAuditLog(db, admin.uid, admin.email, 'NOTIFICATION_SENT', `notifications/${created.id}`, `To: ${created.userId} · ${created.title}`);
       return created;
     });
@@ -3130,12 +3390,15 @@ app.post('/api/admin/support/:id/reply', requireAdmin, async (req: AuthedRequest
     if (!isValidSafeId(id)) {
       return res.status(400).json({ error: 'Invalid ticket ID' });
     }
+    if (status !== undefined && !['open', 'in_progress', 'resolved'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid ticket status value' });
+    }
 
     const ticket = await withDbLock((db) => {
       const t = db.supportTickets.find((item) => item.id === id);
       if (!t) throw new Error('Ticket not found');
       if (['open', 'in_progress', 'resolved'].includes(status)) t.status = status;
-      if (typeof adminReply === 'string') t.adminReply = adminReply.trim();
+      if (typeof adminReply === 'string') t.adminReply = adminReply.trim().slice(0, 2000);
       t.repliedBy = admin.email;
       t.repliedAt = nowIso();
       if (t.userId) {
@@ -3168,8 +3431,47 @@ app.put('/api/admin/settings', requireAdmin, async (req: AuthedRequest, res) => 
     const safeWhatsapp = typeof body.whatsappUrl === 'string' ? sanitizeWebUrl(body.whatsappUrl, false) : undefined;
     const safeCustomQr = typeof body.customUpiQrUrl === 'string' ? sanitizeWebUrl(body.customUpiQrUrl, false) : undefined;
 
+    if (typeof body.supportEmail === 'string' && body.supportEmail.trim()) {
+      const em = body.supportEmail.trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(em)) {
+        return res.status(400).json({ error: 'Enter a valid support email address' });
+      }
+    }
+    if (typeof body.upiId === 'string') {
+      const cleanUpi = body.upiId.trim();
+      if (!cleanUpi || cleanUpi.length < 4 || !cleanUpi.includes('@') || /\s/.test(cleanUpi)) {
+        return res.status(400).json({ error: 'Official UPI ID must be a valid handle (e.g. name@ybl)' });
+      }
+    }
+    if (body.defaultCommissionPercent !== undefined) {
+      const pct = Number(body.defaultCommissionPercent);
+      if (!Number.isFinite(pct) || pct < 0 || pct > 80) {
+        return res.status(400).json({ error: 'Default commission must be between 0% and 80%' });
+      }
+    }
+    if (body.minWithdrawal !== undefined) {
+      const minW = Number(body.minWithdrawal);
+      if (!Number.isFinite(minW) || minW < 1) {
+        return res.status(400).json({ error: 'Minimum withdrawal must be at least ₹1' });
+      }
+    }
+    if (body.maxWithdrawal !== undefined) {
+      const maxW = Number(body.maxWithdrawal);
+      if (!Number.isFinite(maxW) || maxW < 1) {
+        return res.status(400).json({ error: 'Maximum withdrawal must be positive' });
+      }
+    }
+
     const settings = await withDbLock((db) => {
       const s = db.settings;
+      const nextMin =
+        body.minWithdrawal !== undefined ? Number(body.minWithdrawal) : s.minWithdrawal;
+      const nextMax =
+        body.maxWithdrawal !== undefined ? Number(body.maxWithdrawal) : s.maxWithdrawal;
+      if (nextMax < nextMin) {
+        throw new Error('Maximum withdrawal must be greater than or equal to minimum withdrawal');
+      }
+
       if (typeof body.siteName === 'string' && body.siteName.trim()) s.siteName = body.siteName.trim().slice(0, 80);
       if (typeof body.tagline === 'string') s.tagline = body.tagline.trim().slice(0, 160);
       if (typeof body.heroTitle === 'string') s.heroTitle = body.heroTitle.trim().slice(0, 200);
@@ -3182,21 +3484,17 @@ app.put('/api/admin/settings', requireAdmin, async (req: AuthedRequest, res) => 
       if (safeTelegram !== undefined) s.telegramUrl = safeTelegram;
       if (safeWhatsapp !== undefined) s.whatsappUrl = safeWhatsapp;
       if (typeof body.upiId === 'string') s.upiId = body.upiId.trim().slice(0, 120);
-      if (typeof body.upiPayeeName === 'string') s.upiPayeeName = body.upiPayeeName.trim().slice(0, 120);
+      if (typeof body.upiPayeeName === 'string' && body.upiPayeeName.trim()) s.upiPayeeName = body.upiPayeeName.trim().slice(0, 120);
       if (typeof body.upiInstructions === 'string') s.upiInstructions = body.upiInstructions.trim().slice(0, 500);
       if (safeCustomQr !== undefined) s.customUpiQrUrl = safeCustomQr;
-      if (Number.isFinite(Number(body.defaultCommissionPercent))) {
-        s.defaultCommissionPercent = Math.max(0, Math.min(80, Number(body.defaultCommissionPercent)));
+      if (body.defaultCommissionPercent !== undefined) {
+        s.defaultCommissionPercent = Number(body.defaultCommissionPercent);
       }
       if (typeof body.autoApproveCommission === 'boolean') {
         s.autoApproveCommission = body.autoApproveCommission;
       }
-      if (Number.isFinite(Number(body.minWithdrawal)) && Number(body.minWithdrawal) >= 1) {
-        s.minWithdrawal = Number(body.minWithdrawal);
-      }
-      if (Number.isFinite(Number(body.maxWithdrawal)) && Number(body.maxWithdrawal) >= s.minWithdrawal) {
-        s.maxWithdrawal = Number(body.maxWithdrawal);
-      }
+      s.minWithdrawal = nextMin;
+      s.maxWithdrawal = nextMax;
       s.updatedAt = nowIso();
 
       addAuditLog(db, admin.uid, admin.email, 'SETTINGS_UPDATED', 'adminSettings/public', 'Updated platform settings');
